@@ -776,6 +776,9 @@ unsafe extern "C" fn on_header_received(
             request.http_version = http_version.to_ascii_lowercase();
             if request.http_version == b"http/2" {
                 request.note_http2_connection();
+            } else if let Some(easy) = &request.easy {
+                // NB: This may be a preconnect's connection that was taken for HTTP/2.
+                request.multi.forget_http2_connection(easy);
             }
             request.note_whether_origin_multiplexes();
 
@@ -1765,6 +1768,15 @@ impl Request {
 
     /// Takes the result of the transfer, once libcurl is done with it.
     pub fn notify_fetch_complete(&mut self, result_code: c_int) {
+        // NB: libcurl does not tell which version of HTTP a preconnect's connection speaks. Unless the origin is known
+        //     to speak HTTP/1.x, take it for HTTP/2, so that the requests it connects ahead of go over it rather than
+        //     to an alternative service.
+        if self.kind == RequestType::Connect
+            && result_code == CURLE_OK
+            && self.multi.http1_pool.borrow().origin_multiplexes(&self.url) != Some(false)
+        {
+            self.note_http2_connection();
+        }
         // NB: libcurl keeps the connection of a transfer that completed for the next one.
         self.release_http1_connection(result_code == CURLE_OK);
         // NB: A request that failed inside one of libcurl's callbacks has already told its client so. libcurl still

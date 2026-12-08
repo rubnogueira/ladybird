@@ -474,6 +474,13 @@ impl Multi {
             .insert(socket, (host.to_owned(), port));
     }
 
+    /// Forgets the connection of an easy handle's transfer as an HTTP/2 connection, as it turned out to be another.
+    pub fn forget_http2_connection(&self, easy: &Easy) {
+        if let Some(socket) = easy.active_socket() {
+            self.callback_state.http2_connections.borrow_mut().remove(&socket);
+        }
+    }
+
     /// Whether the pool of this multi handle has an HTTP/2 connection open to an origin.
     ///
     /// NB: libcurl does not tell when a connection can no longer take requests, such as after a GOAWAY. Such a
