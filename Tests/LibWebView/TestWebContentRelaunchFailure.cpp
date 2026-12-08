@@ -51,7 +51,12 @@ TEST_CASE(a_tab_whose_process_cannot_be_replaced_is_closed)
 
     WebView::set_helper_process_directory_for_testing("/nonexistent"sv);
     view->debug_request("crash-current-page"sv);
-    Core::EventLoop::current().spin_until([&] { return closed; });
+    // The spare process was launched before, so it can still replace the tab's process once.
+    Core::EventLoop::current().spin_until([&] { return closed || view->crash_overlay_active(); });
+    if (!closed) {
+        view->debug_request("crash-current-page"sv);
+        Core::EventLoop::current().spin_until([&] { return closed; });
+    }
     WebView::set_helper_process_directory_for_testing({});
 
     outln("PASS: a tab whose WebContent process cannot be replaced is closed, and the browser keeps running");
