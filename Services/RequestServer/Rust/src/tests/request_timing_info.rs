@@ -12,10 +12,10 @@ use tokio::net::TcpListener;
 use libipc_rust::wire::{ByteString, Decoder, Encoder};
 
 use super::dns_over_udp::start_udp_dns_server_answering_after;
-use super::harness::{TestHttpServer, TestService, default_options, run_test, start_request};
+use super::harness::{TestHttpServer, TestService, default_options, monotonic_now, run_test, start_request};
 use crate::ipc_types::{
-    HTTP_Cookie_IncludeCredentials, RequestServer_SiteBinding, Requests_ALPNHttpVersion, Requests_NetworkError,
-    Requests_RequestTimingInfo, request_server, request_server_control,
+    AK_Duration, HTTP_Cookie_IncludeCredentials, RequestServer_SiteBinding, Requests_ALPNHttpVersion,
+    Requests_NetworkError, Requests_RequestTimingInfo, request_server, request_server_control,
 };
 
 struct FinishedRequest {
@@ -178,5 +178,49 @@ fn timing_info_includes_the_dns_lookup() {
         assert!(timing.connect_start_microseconds >= timing.domain_lookup_end_microseconds);
         assert!(timing.request_start_microseconds >= delay);
         assert!(i128::from(timing.response_end_microseconds) <= finished.elapsed.as_micros() as i128);
+    });
+}
+
+// A request can wait in its connection before the service reads it, such as while the service starts up. Its timing
+// info counts from when the client made it, so that its phases are not put earlier than they happened.
+#[test]
+fn timing_info_counts_from_when_the_client_made_the_request() {
+    const WAIT: Duration = Duration::from_millis(300);
+
+    run_test(default_options(), async |mut service| {
+        let server =
+            TestHttpServer::start("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello").await;
+        let mut client = service.connect_client(RequestServer_SiteBinding::Unrestricted).await;
+        let now = monotonic_now().0;
+        let requested_at = libhttp_rust::time::Duration::from_milliseconds(now.to_floored_milliseconds() - 300);
+        client.post(request_server::messages::StartRequest {
+            include_credentials: HTTP_Cookie_IncludeCredentials::No,
+            requested_at: AK_Duration(requested_at),
+            ..start_request(1, &server.url("/resource"))
+        });
+        let finished = client.wait_for_request_finished(1).await;
+        assert_eq!(finished.network_error, None);
+
+        let wait = i64::try_from(WAIT.as_micros()).unwrap();
+        assert!(finished.timing_info.domain_lookup_start_microseconds >= wait);
+        assert!(finished.timing_info.response_end_microseconds >= wait);
+    });
+}
+
+// A client cannot move the start of its request's timing info back by more than a minute.
+#[test]
+fn timing_info_counts_from_no_more_than_a_minute_before_the_request_was_read() {
+    run_test(default_options(), async |mut service| {
+        let server =
+            TestHttpServer::start("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello").await;
+        let mut client = service.connect_client(RequestServer_SiteBinding::Unrestricted).await;
+        client.post(request_server::messages::StartRequest {
+            include_credentials: HTTP_Cookie_IncludeCredentials::No,
+            requested_at: AK_Duration(libhttp_rust::time::Duration::ZERO),
+            ..start_request(1, &server.url("/resource"))
+        });
+        let finished = client.wait_for_request_finished(1).await;
+        assert_eq!(finished.network_error, None);
+        assert!(finished.timing_info.domain_lookup_start_microseconds <= 61_000_000);
     });
 }

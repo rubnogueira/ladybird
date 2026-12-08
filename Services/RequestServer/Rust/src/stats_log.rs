@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 /// The clock that every process of the browser stamps its samples with.
 #[cfg(unix)]
-fn monotonic_time_in_nanoseconds() -> i64 {
+pub fn monotonic_time_in_nanoseconds() -> i64 {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: This writes the time to `now`.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
@@ -24,7 +24,7 @@ fn monotonic_time_in_nanoseconds() -> i64 {
 
 /// The clock that every process of the browser stamps its samples with.
 #[cfg(windows)]
-fn monotonic_time_in_nanoseconds() -> i64 {
+pub fn monotonic_time_in_nanoseconds() -> i64 {
     use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
     let (mut ticks_per_second, mut ticks) = (0, 0);

@@ -473,6 +473,8 @@ pub struct FetchParameters {
     pub notify_on_cache_miss: bool,
     /// The page that the performance monitor attributes the request's bytes to, if any.
     pub originating_page_id: Option<u64>,
+    /// When the client made the request, if before the service read it, which its timing info is measured from.
+    pub requested_at: Option<Instant>,
 }
 
 pub fn port_or_default(url: &Url) -> u16 {
@@ -844,7 +846,7 @@ impl Request {
                 cache_entry_was_revalidated: false,
                 wait_for_cache_timer: None,
                 started_waiting_for_cache_at: None,
-                started_at: Instant::now(),
+                started_at: parameters.requested_at.unwrap_or_else(Instant::now),
                 dns_lookup_started_at: None,
                 dns_lookup_ended_at: None,
                 transfer_started_at: None,
@@ -942,6 +944,7 @@ impl Request {
             address_selection_hint: None,
             notify_on_cache_miss: false,
             originating_page_id: None,
+            requested_at: None,
         };
         let request = Self::new(server, client, RequestType::Imported, parameters);
         {
@@ -1210,6 +1213,7 @@ impl Request {
             address_selection_hint: None,
             notify_on_cache_miss: false,
             originating_page_id: None,
+            requested_at: None,
         };
         let request = Self::new(server, client, RequestType::Connect, parameters);
         {
@@ -2126,6 +2130,7 @@ impl Request {
                 address_selection_hint: None,
                 notify_on_cache_miss: false,
                 originating_page_id: None,
+                requested_at: None,
             },
         );
     }

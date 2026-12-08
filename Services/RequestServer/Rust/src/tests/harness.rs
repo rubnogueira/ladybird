@@ -24,10 +24,10 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::curl_sys::{CURL_GLOBAL_DEFAULT, CURLE_OK, curl_global_init};
 use crate::ipc_types::{
-    HTTP_CacheMode, HTTP_Cookie_IncludeCredentials, HTTP_Cookie_SameSiteContext, HTTP_Cookie_SameSiteStatus,
-    HTTP_Header, HTTP_NetworkIsolationKey, RequestServer_IsPrivate, RequestServer_SiteBinding,
-    Requests_CertificateError, Requests_NetworkError, URL_URL, UnixDateTime, request_client, request_server,
-    request_server_control, request_server_control_client,
+    AK_Duration, HTTP_CacheMode, HTTP_Cookie_IncludeCredentials, HTTP_Cookie_SameSiteContext,
+    HTTP_Cookie_SameSiteStatus, HTTP_Header, HTTP_NetworkIsolationKey, RequestServer_IsPrivate,
+    RequestServer_SiteBinding, Requests_CertificateError, Requests_NetworkError, URL_URL, UnixDateTime, request_client,
+    request_server, request_server_control, request_server_control_client,
 };
 use crate::request::{MAXIMUM_WAIT_FOR_CACHE, REVALIDATION_STALL_TIMEOUT, WAIT_FOR_CACHE_TIMEOUT};
 use crate::server::{self, Options};
@@ -528,7 +528,17 @@ pub fn start_request(request_id: u64, url: &str) -> request_server::messages::St
             is_top_level_navigation: false,
             is_safe_method: false,
         },
+        requested_at: monotonic_now(),
     }
+}
+
+/// The time now, by the monotonic clock that every process of the browser shares, as a client tells it.
+pub fn monotonic_now() -> AK_Duration {
+    let nanoseconds = crate::stats_log::monotonic_time_in_nanoseconds();
+    AK_Duration(libhttp_rust::time::Duration::from_parts(
+        nanoseconds.div_euclid(1_000_000_000),
+        u32::try_from(nanoseconds.rem_euclid(1_000_000_000)).unwrap(),
+    ))
 }
 
 /// The network isolation key of a document of a frame site under a top-level site, which claims no cross-site

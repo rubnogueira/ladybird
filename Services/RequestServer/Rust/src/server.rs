@@ -37,7 +37,7 @@ use crate::curl_sys::CURL;
 use crate::debug::{REQUESTSERVER_DEBUG, REQUESTSERVER_WIRE_DEBUG};
 use crate::dns::{DnsSettings, Resolver};
 use crate::ipc_types::{
-    HTTP_Cookie_IncludeCredentials, HTTP_Cookie_PartitionContext, HTTP_Header, HTTP_Proxy, HTTP_ProxyType,
+    AK_Duration, HTTP_Cookie_IncludeCredentials, HTTP_Cookie_PartitionContext, HTTP_Header, HTTP_Proxy, HTTP_ProxyType,
     IPC_TransportHandle, RequestServer_IsPrivate, RequestServer_RequestType, RequestServer_SiteBinding,
     Requests_CacheAccessBucket, Requests_CacheSizes, Requests_ExportedRequest, Requests_NetworkError,
     Requests_RequestTimingInfo, URL_URL, UnixDateTime, request_client, request_server, request_server_control,
@@ -1201,6 +1201,7 @@ impl Server {
                 address_selection_hint: request.address_selection_hint,
                 notify_on_cache_miss: request.notify_on_cache_miss,
                 originating_page_id: Some(request.originating_page_id),
+                requested_at: Some(requested_at(request.requested_at)),
             },
         );
         self.keep_request(client, request_id, fetch);
@@ -1648,4 +1649,19 @@ pub async fn run(control: Transport, options: Options) {
     for client_id in client_ids {
         server.client_disconnected(client_id);
     }
+}
+
+/// When a client made a request, by the monotonic clock that every process of the browser shares, as an instant of the
+/// service's own clock.
+// NB: A request can wait in its connection until the service reads it, such as while the service starts up. The
+//     client's word only moves the start of its own request's timing info, and not by more than a minute.
+fn requested_at(monotonic_time: AK_Duration) -> std::time::Instant {
+    const MAXIMUM_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+    let requested_at_in_nanoseconds = i128::from(monotonic_time.0.to_floored_seconds()) * 1_000_000_000
+        + i128::from(monotonic_time.0.nanoseconds_within_second());
+    let waited_in_nanoseconds = i128::from(stats_log::monotonic_time_in_nanoseconds()) - requested_at_in_nanoseconds;
+    let waited = std::time::Duration::from_nanos(u64::try_from(waited_in_nanoseconds.max(0)).unwrap_or(u64::MAX))
+        .min(MAXIMUM_WAIT);
+    let now = std::time::Instant::now();
+    now.checked_sub(waited).unwrap_or(now)
 }
