@@ -1123,17 +1123,100 @@ fn system_resolver_starts_over_once_a_grace_window_result_has_expired() {
     assert!(harness.system.is_empty());
     assert_eq!(harness.addresses(joined), vec![IpAddr::V4(A_ADDRESS)]);
 
+    // The expired A record answers at once, while the name is looked up again from the start.
     harness.advance(Duration::from_secs(u64::from(SYSTEM_RESOLVER_SYNTHETIC_TTL_SECONDS)));
     let later = harness.lookup("example.com");
+    assert_eq!(harness.addresses(later), vec![IpAddr::V4(A_ADDRESS)]);
     let (a, aaaa) = system_requests(&mut harness);
-    assert!(!harness.done.contains_key(&later));
 
     // The answer to the abandoned resolution changes nothing for the new one.
     harness.system_resolved(stalled_aaaa.unwrap(), Ok(vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]));
-    assert!(!harness.done.contains_key(&later));
+    let joined = harness.lookup("example.com");
+    assert!(harness.system.is_empty());
+    assert!(!harness.done.contains_key(&joined));
     harness.system_resolved(a, Ok(vec![IpAddr::V4(A_ADDRESS)]));
     harness.system_resolved(aaaa.unwrap(), Ok(vec![]));
-    assert_eq!(harness.addresses(later), vec![IpAddr::V4(A_ADDRESS)]);
+    assert_eq!(harness.addresses(joined), vec![IpAddr::V4(A_ADDRESS)]);
+}
+
+// Answers the lookup that the harness has just made over UDP, with records that live for the given TTL.
+fn answer_udp_with_ttl(harness: &mut Harness, ttl: u32) {
+    for (connection, query) in harness.take_writes() {
+        let response = respond(&query, |response| {
+            for answer in &mut response.answers {
+                answer.ttl = ttl;
+            }
+        });
+        harness.receive(connection, &response);
+    }
+}
+
+#[test]
+fn recently_expired_records_answer_while_the_name_is_looked_up_again() {
+    let mut harness = Harness::udp();
+    let first = harness.lookup("example.com");
+    let connection = harness.connects[0].connection;
+    harness.connected(connection);
+    answer_udp_with_ttl(&mut harness, 30);
+    assert_eq!(harness.addresses(first).len(), 2);
+
+    harness.advance(Duration::from_secs(50));
+    let stale = harness.lookup("example.com");
+    assert_eq!(harness.addresses(stale).len(), 2);
+    // The lookup in the background went out, and its answer is cached.
+    assert_eq!(harness.writes.len(), 2);
+    answer_udp_with_ttl(&mut harness, 30);
+    let fresh = harness.lookup("example.com");
+    assert!(harness.writes.is_empty());
+    assert_eq!(harness.addresses(fresh).len(), 2);
+}
+
+#[test]
+fn records_that_expired_long_ago_do_not_answer() {
+    let mut harness = Harness::udp();
+    let first = harness.lookup("example.com");
+    let connection = harness.connects[0].connection;
+    harness.connected(connection);
+    answer_udp_with_ttl(&mut harness, 30);
+    assert_eq!(harness.addresses(first).len(), 2);
+
+    harness.advance(Duration::from_secs(30 + 61));
+    let later = harness.lookup("example.com");
+    assert!(!harness.done.contains_key(&later));
+    answer_udp_with_ttl(&mut harness, 30);
+    assert_eq!(harness.addresses(later).len(), 2);
+}
+
+#[test]
+fn records_with_a_ttl_of_zero_do_not_answer_once_expired() {
+    let mut harness = Harness::udp();
+    let first = harness.lookup("example.com");
+    let connection = harness.connects[0].connection;
+    harness.connected(connection);
+    answer_udp_with_ttl(&mut harness, 0);
+    assert_eq!(harness.addresses(first).len(), 2);
+
+    harness.advance(Duration::from_secs(1));
+    let later = harness.lookup("example.com");
+    assert!(!harness.done.contains_key(&later));
+}
+
+#[test]
+fn recently_expired_records_do_not_answer_a_lookup_that_must_be_validated() {
+    let mut harness = Harness::udp();
+    let first = harness.lookup("example.com");
+    let connection = harness.connects[0].connection;
+    harness.connected(connection);
+    answer_udp_with_ttl(&mut harness, 30);
+    assert_eq!(harness.addresses(first).len(), 2);
+
+    harness.advance(Duration::from_secs(50));
+    let options = LookupOptions {
+        validate_dnssec_locally: true,
+        ..LookupOptions::default()
+    };
+    let validated = harness.lookup_with("example.com", &[ResourceType::A, ResourceType::AAAA], options);
+    assert!(!harness.done.contains_key(&validated));
 }
 
 fn soa(ttl: u32, minimum: u32) -> ResourceRecord {

@@ -177,6 +177,8 @@ enum LookupWaiter {
     External(LookupId),
     // The server is given by name, and connecting to it waits for its address.
     ServerAddress(ConnectionId),
+    // A lookup in the background, which replaces records that a lookup was answered with after they expired.
+    Refresh,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -569,6 +571,14 @@ impl Resolver {
             return self.settle_lookup_waiter(waiter, Ok(result), now);
         }
 
+        if !is_server_address
+            && !options.validate_dnssec_locally
+            && let Some(result) = self.cache.take_recently_expired(name, &queried_types, now)
+        {
+            self.settle_lookup_waiter(waiter, Ok(result), now);
+            return self.start_lookup(LookupWaiter::Refresh, name, class, desired_types, options, now);
+        }
+
         if uses_system_resolver {
             if !is_link_local_name && options.validate_dnssec_locally {
                 return self.settle_lookup_waiter(
@@ -643,6 +653,7 @@ impl Resolver {
         match waiter {
             LookupWaiter::External(lookup) => self.actions.push_back(Action::LookupDone { lookup, result }),
             LookupWaiter::ServerAddress(connection) => self.server_address_resolved(connection, result, now),
+            LookupWaiter::Refresh => {}
         }
     }
 

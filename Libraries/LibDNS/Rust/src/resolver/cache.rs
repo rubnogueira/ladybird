@@ -44,6 +44,12 @@ impl LookupResult {
     }
 }
 
+// NB: Like Firefox, a lookup is answered with records that expired only a little while ago, while the name is looked up
+//     again in the background, rather than made to wait for that lookup. A request to a host that the page keeps
+//     using would otherwise wait for a DNS round trip every time its records expire, even when the connection it ends
+//     up on is already open.
+const RECENTLY_EXPIRED_WINDOW: Duration = Duration::from_secs(60);
+
 struct RecordWithExpiration {
     record: ResourceRecord,
     expiration: Instant,
@@ -55,6 +61,8 @@ pub(crate) struct CacheEntry {
     request_done: bool,
     security_status: Option<SecurityStatus>,
     records: Vec<RecordWithExpiration>,
+    // Records that expired less than RECENTLY_EXPIRED_WINDOW ago.
+    recently_expired: Vec<RecordWithExpiration>,
     // Types the lookup found no records of, and until when that negative answer holds.
     negative_answers: HashMap<ResourceType, Instant>,
 }
@@ -67,6 +75,7 @@ impl CacheEntry {
             request_done: false,
             security_status: None,
             records: Vec::new(),
+            recently_expired: Vec::new(),
             negative_answers: HashMap::new(),
         }
     }
@@ -127,7 +136,15 @@ impl CacheEntry {
         // RFC 1035, 3.2.1. Format
         // Zero values are interpreted to mean that the RR can only be used for the transaction in progress, and
         // should not be cached.
-        self.records.retain(|record| record.expiration > now);
+        let (live, expired): (Vec<_>, Vec<_>) = std::mem::take(&mut self.records)
+            .into_iter()
+            .partition(|record| record.expiration > now);
+        self.records = live;
+        // A record that must not be cached at all is never served once expired either.
+        self.recently_expired
+            .extend(expired.into_iter().filter(|record| record.record.ttl != 0));
+        self.recently_expired
+            .retain(|record| now.saturating_duration_since(record.expiration) <= RECENTLY_EXPIRED_WINDOW);
         self.negative_answers.retain(|_, expiration| *expiration > now);
 
         if self.records.is_empty() && self.negative_answers.is_empty() && self.request_done {
@@ -198,6 +215,38 @@ impl Cache {
             return None;
         }
         Some(entry)
+    }
+
+    /// Takes the entry for the name, if records of the types expired less than a little while ago and none of those types
+    /// has fresh records, and answers with those records, so that a lookup made in the background can replace them.
+    pub(crate) fn take_recently_expired(
+        &mut self,
+        name: &str,
+        desired_types: &[ResourceType],
+        now: Instant,
+    ) -> Option<Arc<LookupResult>> {
+        let entry = self.entries.get_mut(name)?;
+        entry.expire(now);
+        if desired_types.iter().any(|rtype| entry.has_record_of_type(*rtype)) {
+            return None;
+        }
+        let records: Vec<ResourceRecord> = entry
+            .recently_expired
+            .iter()
+            .map(|record| &record.record)
+            .filter(|record| record.rtype == ResourceType::CNAME || desired_types.contains(&record.rtype))
+            .cloned()
+            .collect();
+        if !records.iter().any(|record| desired_types.contains(&record.rtype)) {
+            return None;
+        }
+        let result = Arc::new(LookupResult {
+            name: entry.name.clone(),
+            records,
+            security_status: entry.security_status,
+        });
+        self.entries.remove(name);
+        Some(result)
     }
 
     pub(crate) fn was_validated(entry: &CacheEntry) -> bool {
