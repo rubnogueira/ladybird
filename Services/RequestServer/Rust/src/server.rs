@@ -61,7 +61,7 @@ const IDLE_MEMORY_COLLECTION_DELAY: std::time::Duration = std::time::Duration::f
 
 const MAX_WEBSOCKETS_PER_CLIENT: usize = 256;
 const MAX_WEBSOCKETS: usize = 1024;
-const MAXIMUM_CONNECTIONS_PER_HOST: c_long = 6;
+pub const MAXIMUM_CONNECTIONS_PER_HOST: c_long = 6;
 
 pub struct Options {
     /// Where statistics about the process are logged, if anywhere.
@@ -1323,6 +1323,8 @@ impl Server {
         drop(requests);
         let revalidation_requests = std::mem::take(&mut *client.revalidation_requests.borrow_mut());
         drop(revalidation_requests);
+        let http1_connects = std::mem::take(&mut *client.http1_connects.borrow_mut());
+        drop(http1_connects);
         client.pending_websockets.borrow_mut().clear();
         client.websocket_cookie_requests.borrow_mut().clear();
         let websockets = std::mem::take(&mut *client.websockets.borrow_mut());

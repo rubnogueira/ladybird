@@ -8,6 +8,7 @@
 
 use core::ffi::{c_char, c_int, c_long, c_void};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
@@ -50,7 +51,7 @@ use crate::ipc_types::{
     request_client, request_server_control_client,
 };
 use crate::pipe::{self, PipeEnd, Received, UnwatchedPipeEnd};
-use crate::server::{Server, Transfer};
+use crate::server::{MAXIMUM_CONNECTIONS_PER_HOST, Server, Transfer};
 use crate::tls;
 use crate::wire_log::{self, LifecycleEvent, WireStats};
 
@@ -76,6 +77,104 @@ pub const MAXIMUM_RESPONSE_BODY_PREFIX_SIZE: usize = 1445;
 const UPLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
 pub type RequestRef = Rc<RefCell<Request>>;
+
+/// The urgency of a response whose request says nothing about it.
+/// https://www.rfc-editor.org/rfc/rfc9218#name-urgency
+const DEFAULT_URGENCY: u8 = 3;
+
+/// What the transfers of a connection pool found out about the connections to an origin that speaks HTTP/1.x, which
+/// serve one transfer at a time, see Request::start_transfer(). The counts may be off when a server closes a connection,
+/// which only costs a transfer the connection it would otherwise have made.
+#[derive(Default)]
+struct Http1Origin {
+    busy_connections: usize,
+    idle_connections: usize,
+    pending_connections: usize,
+    /// The transfers that wait for a connection, by urgency, and of those the one that waited longest first.
+    waiting_transfers: Vec<(u8, Weak<RefCell<Request>>)>,
+}
+
+/// What the transfers of a connection pool found out about the origins that they went to, which the pool knows by their
+/// scheme, host and port.
+#[derive(Default)]
+pub struct Http1Pool {
+    /// Whether each origin that a response came from multiplexes its requests over a connection.
+    origin_multiplexes: HashMap<String, bool>,
+    origins: HashMap<String, Http1Origin>,
+}
+
+impl Http1Pool {
+    fn origin_multiplexes(&self, url: &Url) -> Option<bool> {
+        self.origin_multiplexes.get(&connection_pool_key(url)).copied()
+    }
+}
+
+/// How a request takes part in the late binding of HTTP/1.x connections, see Request::start_transfer().
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Http1ConnectionUse {
+    None,
+    WaitsForConnection,
+    HoldsConnection,
+    MakesConnection,
+}
+
+fn connection_pool_key(url: &Url) -> String {
+    format!(
+        "{}://{}:{}",
+        url.scheme(),
+        url.serialized_host().unwrap_or_default(),
+        port_or_default(url)
+    )
+}
+
+/// Offers a connection to an origin that is ready, or none if the connection that was made for it is gone, to the
+/// transfer that waited longest for one, if any.
+fn offer_http1_connection(multi: &Rc<Multi>, key: &str, connection_is_idle: bool) {
+    loop {
+        let waiting = {
+            let mut pool = multi.http1_pool.borrow_mut();
+            let Some(origin) = pool.origins.get_mut(key) else {
+                return;
+            };
+            // NB: Each waiting transfer had a connection made for it. One that failed leaves a transfer to make its own.
+            let waiting_transfer_takes_it = !origin.waiting_transfers.is_empty()
+                && (connection_is_idle || origin.waiting_transfers.len() > origin.pending_connections);
+            if !waiting_transfer_takes_it {
+                if connection_is_idle {
+                    origin.idle_connections += 1;
+                }
+                if origin.busy_connections == 0
+                    && origin.idle_connections == 0
+                    && origin.pending_connections == 0
+                    && origin.waiting_transfers.is_empty()
+                {
+                    pool.origins.remove(key);
+                }
+                return;
+            }
+            origin.waiting_transfers.remove(0).1
+        };
+        let Some(request) = waiting.upgrade() else {
+            continue;
+        };
+        let Ok(mut request) = request.try_borrow_mut() else {
+            // The request is in the middle of something further up, so it takes the connection once that is done.
+            let (multi, key) = (multi.clone(), key.to_owned());
+            tokio::task::spawn_local(async move {
+                if let Some(request) = waiting.upgrade()
+                    && request.borrow_mut().start_waiting_transfer()
+                {
+                    return;
+                }
+                offer_http1_connection(&multi, &key, connection_is_idle);
+            });
+            return;
+        };
+        if request.start_waiting_transfer() {
+            return;
+        }
+    }
+}
 
 /// A transfer lease is named by the client ID and request ID that its request started with.
 pub type TransferLeaseKey = (i32, u64);
@@ -376,6 +475,9 @@ pub struct Request {
     dns_lookup_ended_at: Option<Instant>,
     /// When curl's transfer started, which curl's timing info is measured from.
     transfer_started_at: Option<Instant>,
+    http1_connection_use: Http1ConnectionUse,
+    /// Whether the request makes a connection for a transfer that waits for one, see start_transfer().
+    connects_for_waiting_http1_transfer: bool,
     /// The file holding the body of a cached response, which the client reads directly.
     transferred_body_file: Option<CacheEntryBodyFile>,
     request_start_time: HttpTime,
@@ -675,6 +777,7 @@ unsafe extern "C" fn on_header_received(
             if request.http_version == b"http/2" {
                 request.note_http2_connection();
             }
+            request.note_whether_origin_multiplexes();
 
             // We need to extract the HTTP reason phrase since it can be a custom value. Fetching infrastructure needs
             // this value for setting the status message.
@@ -850,6 +953,8 @@ impl Request {
                 dns_lookup_started_at: None,
                 dns_lookup_ended_at: None,
                 transfer_started_at: None,
+                http1_connection_use: Http1ConnectionUse::None,
+                connects_for_waiting_http1_transfer: false,
                 transferred_body_file: None,
                 request_start_time: HttpTime::now(),
                 export: None,
@@ -1222,6 +1327,56 @@ impl Request {
             request.transition_to_state(State::DnsLookup);
         }
         request
+    }
+
+    /// Starts a request that makes a connection to the origin of the URL for a transfer that waits for one, see
+    /// start_transfer().
+    pub fn connect_for_waiting_http1_transfer(
+        server: &Rc<Server>,
+        client: &Rc<Client>,
+        request_id: u64,
+        url: Url,
+        wire_url: URL_URL,
+    ) -> RequestRef {
+        let key = connection_pool_key(&url);
+        let parameters = FetchParameters {
+            request_id,
+            url,
+            wire_url,
+            method: Vec::new(),
+            request_headers: HeaderList::new(),
+            request_body: Vec::new(),
+            cache_mode: CacheMode::Default,
+            network_isolation_key: None,
+            include_credentials: HTTP_Cookie_IncludeCredentials::Yes,
+            same_site_context: CROSS_SITE_CONTEXT,
+            transfer_lease: None,
+            address_selection_hint: None,
+            notify_on_cache_miss: false,
+            originating_page_id: None,
+            requested_at: None,
+        };
+        let request = Self::new(server, client, RequestType::Connect, parameters);
+        {
+            let mut request = request.borrow_mut();
+            request.connect_cache_level = RequestServer_CacheLevel::CreateConnection;
+            request.connects_for_waiting_http1_transfer = true;
+            request.http1_connection_use = Http1ConnectionUse::MakesConnection;
+            request
+                .multi
+                .http1_pool
+                .borrow_mut()
+                .origins
+                .entry(key)
+                .or_default()
+                .pending_connections += 1;
+            request.transition_to_state(State::DnsLookup);
+        }
+        request
+    }
+
+    pub fn connects_for_waiting_http1_transfer(&self) -> bool {
+        self.connects_for_waiting_http1_transfer
     }
 
     /// Reports the bytes that the transfer has sent and received since the last sample to the performance monitor.
@@ -1610,6 +1765,8 @@ impl Request {
 
     /// Takes the result of the transfer, once libcurl is done with it.
     pub fn notify_fetch_complete(&mut self, result_code: c_int) {
+        // NB: libcurl keeps the connection of a transfer that completed for the next one.
+        self.release_http1_connection(result_code == CURLE_OK);
         // NB: A request that failed inside one of libcurl's callbacks has already told its client so. libcurl still
         //     reports the transfer that the callback aborted, which there is nothing left to do with.
         if self.is_complete() {
@@ -1806,6 +1963,20 @@ impl Request {
             return;
         };
         self.multi.note_http2_connection(easy, host, port_or_default(&self.url));
+    }
+
+    /// Notes whether the origin of the request multiplexes its requests over a connection, from the version of HTTP
+    /// that the response came in, unless the response came from an alternative service or through a proxy.
+    fn note_whether_origin_multiplexes(&self) {
+        if self.alternative_service.is_some() || self.proxy.is_some() {
+            return;
+        }
+        let multiplexes = !matches!(self.http_version.as_slice(), b"http/1.0" | b"http/1.1");
+        self.multi
+            .http1_pool
+            .borrow_mut()
+            .origin_multiplexes
+            .insert(connection_pool_key(&self.url), multiplexes);
     }
 
     fn update_alternative_services(&mut self) {
@@ -2761,9 +2932,20 @@ impl Request {
         // over one. The TLS handshake tells curl if a connection can multiplex. A plain HTTP connection only tells curl
         // through the response, and that response may be waiting for this very request. An unpatched curl leaves the
         // requests waiting in the same way over TLS, so builds with a system curl go without this.
-        if self.server.options.curl_wakes_all_pending_transfers && self.url.scheme() == "https" {
+        // An origin known to speak HTTP/1.x never multiplexes, so waiting for it to say so only delays the request.
+        if self.server.options.curl_wakes_all_pending_transfers
+            && self.url.scheme() == "https"
+            && self.multi.http1_pool.borrow().origin_multiplexes(&self.url) != Some(false)
+        {
             self.set_long_option(CURLOPT_PIPEWAIT, 1);
         }
+
+        // NB: Servers that schedule HTTP/2 streams by the priorities of RFC 7540 see the urgency in the weight of the
+        //     stream.
+        self.set_long_option(
+            CURLOPT_STREAM_WEIGHT,
+            c_long::from(256 - 32 * u16::from(self.urgency())),
+        );
 
         // Nobody waits on a background revalidation, so nothing else would ever notice one whose connection silently
         // died. While it lives, it holds its cache entry open and every request for the same URL waits on it, so give
@@ -2819,7 +3001,124 @@ impl Request {
 
         self.set_transfer_callbacks();
         self.set_connection_target();
+        self.start_transfer();
+    }
+
+    // NB: An HTTP/1.x connection serves one transfer at a time. libcurl binds a transfer that finds no idle connection
+    //     to a new connection as soon as it starts making one, even if a busy connection to the origin becomes idle
+    //     long before the new one is ready: a new connection costs a TCP and a TLS handshake, while the transfers that
+    //     hold the others are often nearly done. So a transfer to an origin known to speak HTTP/1.x that would need a
+    //     new connection while other transfers to the origin hold theirs waits for whichever connection is ready
+    //     first, one of those or a new one that is made for it, as in other engines. It waits no longer than its own
+    //     connection would have taken.
+    fn start_transfer(&mut self) {
+        let may_wait_for_connection = self.kind == RequestType::Fetch
+            && self.server.options.curl_has_connect_only_preconnect
+            && self.proxy.is_none()
+            && self.alternative_service.is_none()
+            && matches!(self.url.scheme(), "http" | "https")
+            && self.multi.http1_pool.borrow().origin_multiplexes(&self.url) == Some(false);
+        if !may_wait_for_connection {
+            self.add_easy_handle_to_multi();
+            return;
+        }
+
+        let waits_for_connection = {
+            let mut pool = self.multi.http1_pool.borrow_mut();
+            let origin = pool.origins.entry(connection_pool_key(&self.url)).or_default();
+            let connections = origin.busy_connections + origin.idle_connections + origin.pending_connections;
+            if origin.idle_connections == 0
+                && origin.busy_connections > 0
+                && connections < MAXIMUM_CONNECTIONS_PER_HOST as usize
+            {
+                // NB: The most urgent transfer gets the next connection, and the one that waited longest of those.
+                let urgency = self.urgency();
+                let position = origin
+                    .waiting_transfers
+                    .iter()
+                    .position(|(waiting_urgency, _)| *waiting_urgency > urgency)
+                    .unwrap_or(origin.waiting_transfers.len());
+                origin.waiting_transfers.insert(position, (urgency, self.this.clone()));
+                true
+            } else {
+                origin.idle_connections = origin.idle_connections.saturating_sub(1);
+                false
+            }
+        };
+        if waits_for_connection {
+            self.http1_connection_use = Http1ConnectionUse::WaitsForConnection;
+            self.client
+                .connect_for_waiting_http1_transfer(&self.server, &self.url, &self.wire_url);
+            return;
+        }
+        self.hold_http1_connection_and_add_transfer();
+    }
+
+    /// The urgency of the response, from 0 for the most urgent to 7, as the request's Priority header gives it.
+    /// https://www.rfc-editor.org/rfc/rfc9218#name-urgency
+    fn urgency(&self) -> u8 {
+        let Some(priority) = self.request_headers.get(b"Priority") else {
+            return DEFAULT_URGENCY;
+        };
+        priority
+            .split(|&byte| byte == b',')
+            .find_map(|parameter| match parameter.trim_ascii() {
+                [b'u', b'=', digit @ b'0'..=b'7'] => Some(digit - b'0'),
+                _ => None,
+            })
+            .unwrap_or(DEFAULT_URGENCY)
+    }
+
+    /// Starts the transfer of a request that waits for an HTTP/1.x connection, once one is ready. Returns false if the
+    /// request no longer waits for one.
+    fn start_waiting_transfer(&mut self) -> bool {
+        if self.http1_connection_use != Http1ConnectionUse::WaitsForConnection {
+            return false;
+        }
+        self.hold_http1_connection_and_add_transfer();
+        true
+    }
+
+    fn hold_http1_connection_and_add_transfer(&mut self) {
+        self.http1_connection_use = Http1ConnectionUse::HoldsConnection;
+        self.multi
+            .http1_pool
+            .borrow_mut()
+            .origins
+            .entry(connection_pool_key(&self.url))
+            .or_default()
+            .busy_connections += 1;
         self.add_easy_handle_to_multi();
+    }
+
+    fn release_http1_connection(&mut self, connection_is_idle: bool) {
+        let connection_use = std::mem::replace(&mut self.http1_connection_use, Http1ConnectionUse::None);
+        if connection_use == Http1ConnectionUse::None {
+            return;
+        }
+        let key = connection_pool_key(&self.url);
+        {
+            let mut pool = self.multi.http1_pool.borrow_mut();
+            let Some(origin) = pool.origins.get_mut(&key) else {
+                return;
+            };
+            match connection_use {
+                Http1ConnectionUse::None => unreachable!(),
+                Http1ConnectionUse::WaitsForConnection => {
+                    origin
+                        .waiting_transfers
+                        .retain(|(_, waiting)| !waiting.ptr_eq(&self.this));
+                    return;
+                }
+                Http1ConnectionUse::HoldsConnection => {
+                    origin.busy_connections = origin.busy_connections.saturating_sub(1);
+                }
+                Http1ConnectionUse::MakesConnection => {
+                    origin.pending_connections = origin.pending_connections.saturating_sub(1);
+                }
+            }
+        }
+        offer_http1_connection(&self.multi, &key, connection_is_idle);
     }
 
     fn set_request_body_and_headers(&mut self) {
@@ -3103,6 +3402,8 @@ impl Request {
     }
 
     fn free_curl_structs(&mut self) {
+        // NB: An HTTP/1.x connection that was taken off a transfer before it completed is closed.
+        self.release_http1_connection(false);
         self.detach_curl_handle_from_multi();
 
         if self.easy.is_some() {

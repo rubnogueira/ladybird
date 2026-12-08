@@ -51,6 +51,8 @@ pub struct Multi {
     /// Called with every transfer that libcurl reports as done in one pass, and their results.
     on_done: RefCell<Option<OnDone>>,
     this: Weak<Multi>,
+    /// What the transfers of the multi handle found out about the HTTP/1.x connections in its pool.
+    pub http1_pool: RefCell<crate::request::Http1Pool>,
 }
 
 unsafe extern "C" fn on_socket(
@@ -358,6 +360,7 @@ impl Multi {
             timer: RefCell::default(),
             on_done: RefCell::default(),
             this: this.clone(),
+            http1_pool: RefCell::default(),
         });
 
         let callback_state = (&raw const *multi.callback_state).cast_mut().cast::<c_void>();

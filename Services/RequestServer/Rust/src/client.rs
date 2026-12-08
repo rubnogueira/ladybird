@@ -115,6 +115,9 @@ pub struct Client {
     /// Background revalidations of stored responses, which the client does not know about.
     pub revalidation_requests: RefCell<HashMap<u64, RequestRef>>,
     next_revalidation_request_id: Cell<u64>,
+    /// The connections that are made for requests that wait for an HTTP/1.x connection, see Request::start_transfer().
+    pub http1_connects: RefCell<HashMap<u64, RequestRef>>,
+    next_http1_connect_id: Cell<u64>,
     pub pending_known_hsts_host_lookups: RefCell<HashSet<u64>>,
     /// Counts the requests that the client starts in one go, for the wire-activity logging.
     pub request_bursts: BurstCounter,
@@ -173,6 +176,8 @@ impl Client {
             requests: RefCell::default(),
             revalidation_requests: RefCell::default(),
             next_revalidation_request_id: Cell::new(0),
+            http1_connects: RefCell::default(),
+            next_http1_connect_id: Cell::new(0),
             pending_known_hsts_host_lookups: RefCell::default(),
             request_bursts: BurstCounter::default(),
             websockets: RefCell::default(),
@@ -203,10 +208,38 @@ impl Client {
 
     /// Forgets a request that is done, unless it stays around for another client to adopt.
     pub fn request_complete(&self, request: &Request) {
+        if request.connects_for_waiting_http1_transfer() {
+            // NB: The caller is usually in the middle of using the request, so it is removed from a deferred task.
+            let (this, request_id) = (self.this.clone(), request.request_id());
+            tokio::task::spawn_local(async move {
+                if let Some(this) = this.upgrade() {
+                    let request = this.http1_connects.borrow_mut().remove(&request_id);
+                    drop(request);
+                }
+            });
+            return;
+        }
         if request.transfer_lease().is_some() {
             return;
         }
         self.remove_completed_request_later(request.request_id(), request.kind());
+    }
+
+    /// Makes a connection to the origin of the URL for a request that waits for one, see Request::start_transfer().
+    pub fn connect_for_waiting_http1_transfer(
+        &self,
+        server: &Rc<Server>,
+        url: &Url,
+        wire_url: &crate::ipc_types::URL_URL,
+    ) {
+        let Some(this) = self.this.upgrade() else {
+            return;
+        };
+        let request_id = self.next_http1_connect_id.get();
+        self.next_http1_connect_id.set(request_id + 1);
+        let request =
+            Request::connect_for_waiting_http1_transfer(server, &this, request_id, url.clone(), wire_url.clone());
+        self.http1_connects.borrow_mut().insert(request_id, request);
     }
 
     /// Starts a request that refreshes a stored response.

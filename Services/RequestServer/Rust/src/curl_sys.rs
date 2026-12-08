@@ -123,6 +123,7 @@ pub const CURLOPT_LOW_SPEED_LIMIT: LongOption = LongOption(19);
 pub const CURLOPT_LOW_SPEED_TIME: LongOption = LongOption(20);
 pub const CURLOPT_HTTP_VERSION: LongOption = LongOption(84);
 pub const CURLOPT_PIPEWAIT: LongOption = LongOption(237);
+pub const CURLOPT_STREAM_WEIGHT: LongOption = LongOption(239);
 pub const CURLOPT_WS_OPTIONS: LongOption = LongOption(320);
 pub const CURLWS_RAW_MODE: c_long = 1 << 0;
 pub const CURLOPT_CONNECT_TO: ListOption = ListOption(10243);
