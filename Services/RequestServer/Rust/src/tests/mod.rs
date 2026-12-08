@@ -20,6 +20,7 @@ mod cookie_responses;
 mod disk_cache_waiters;
 mod dns_over_udp;
 mod export_import;
+mod http2_connection_coalescing;
 mod http2_connection_specific_fields;
 mod network_usage;
 // NB: Only on Linux does the service have the UI process look names up, which is what these tests answer for.

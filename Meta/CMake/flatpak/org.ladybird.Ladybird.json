@@ -691,6 +691,10 @@
         {
           "type": "patch",
           "path": "../vcpkg/overlay-ports/curl/preconnect.patch"
+        },
+        {
+          "type": "patch",
+          "path": "../vcpkg/overlay-ports/curl/coalesce.patch"
         }
       ],
       "config-opts": [

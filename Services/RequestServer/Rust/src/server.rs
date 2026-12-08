@@ -78,6 +78,8 @@ pub struct Options {
     pub curl_wakes_all_pending_transfers: bool,
     /// Whether libcurl leaves the connection of a connect-only transfer in its pool for later transfers to reuse.
     pub curl_has_connect_only_preconnect: bool,
+    /// Whether libcurl can have a transfer reuse an HTTP/2 connection to another host that may serve it.
+    pub curl_has_coalesce: bool,
     /// How long a request waits for a cache entry that another request has open and makes no progress with.
     pub wait_for_cache_timeout: std::time::Duration,
     /// How long a request waits for a cache entry that another request has open, however much progress that one makes.

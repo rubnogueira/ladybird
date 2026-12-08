@@ -12,7 +12,7 @@ use core::ffi::{c_int, c_long, c_uchar, c_uint, c_void};
 use std::ffi::CStr;
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -29,6 +29,7 @@ const SSL_CLIENT_HELLO_SUCCESS: c_int = 1;
 const SSL_TLSEXT_ERR_OK: c_int = 0;
 const SSL_TLSEXT_ERR_NOACK: c_int = 3;
 const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
+const TLSEXT_NAMETYPE_HOST_NAME: c_int = 0;
 const TLS1_2_VERSION: c_long = 0x0303;
 
 #[repr(C)]
@@ -75,6 +76,7 @@ unsafe extern "C" {
     fn SSL_read(ssl: *mut SSL, buffer: *mut c_void, length: c_int) -> c_int;
     fn SSL_write(ssl: *mut SSL, buffer: *const c_void, length: c_int) -> c_int;
     fn SSL_shutdown(ssl: *mut SSL) -> c_int;
+    fn SSL_get_servername(ssl: *const SSL, kind: c_int) -> *const std::ffi::c_char;
 }
 
 /// Reads the certificate that a PEM document holds.
@@ -151,6 +153,15 @@ impl TlsStream {
         }
     }
 
+    /// The name of the server that the client asked for in its handshake, if any.
+    pub fn server_name(&self) -> Option<String> {
+        // SAFETY: The connection is alive, and the name, if any, lives as long as the connection.
+        unsafe {
+            let name = SSL_get_servername(self.ssl, TLSEXT_NAMETYPE_HOST_NAME);
+            (!name.is_null()).then(|| CStr::from_ptr(name).to_string_lossy().into_owned())
+        }
+    }
+
     pub fn write_all(&mut self, bytes: &[u8]) -> bool {
         // SAFETY: The connection is alive, and this writes the bytes of the slice.
         let count = unsafe { SSL_write(self.ssl, bytes.as_ptr().cast(), bytes.len() as c_int) };
@@ -163,6 +174,9 @@ struct Context(*mut SSL_CTX);
 
 // SAFETY: OpenSSL lets any one thread at a time use a context.
 unsafe impl Send for Context {}
+// SAFETY: OpenSSL lets several threads make connections from one context at once, which is all that the threads of a
+//         server that serves connections concurrently do with it.
+unsafe impl Sync for Context {}
 
 impl Drop for Context {
     fn drop(&mut self) {
@@ -231,6 +245,20 @@ unsafe extern "C" fn select_http2(
     SSL_TLSEXT_ERR_NOACK
 }
 
+fn serve_connection(context: &Context, connection: &TcpStream, serve: &(dyn Fn(&mut TlsStream) + Send + Sync)) {
+    // SAFETY: The connection is made and freed here, and its socket stays open meanwhile.
+    unsafe {
+        let ssl = SSL_new(context.0);
+        SSL_set_fd(ssl, connection.as_raw_fd());
+        // NB: A client that rejects the certificate closes the connection mid-handshake.
+        if SSL_accept(ssl) == 1 {
+            serve(&mut TlsStream { ssl });
+            SSL_shutdown(ssl);
+        }
+        SSL_free(ssl);
+    }
+}
+
 /// Listens on a local port that no server of this process has listened on before.
 // NB: The service remembers what it learns about the certificate of a host and port for as long as the process lives,
 //     and every test runs in the one process.
@@ -255,8 +283,9 @@ pub fn listen_on_unused_port() -> TcpListener {
 pub struct TlsServer {
     port: u16,
     is_stopping: Arc<AtomicBool>,
-    /// The connection that the server is serving, if it is serving one.
+    /// The connection that the server is serving, if it is serving one at a time.
     current_connection: Arc<Mutex<Option<TcpStream>>>,
+    connection_count: Arc<AtomicUsize>,
     offered_cipher_suites: Arc<Mutex<Vec<String>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -268,6 +297,35 @@ impl TlsServer {
         key: &str,
         application_protocol: ApplicationProtocol,
         serve: impl Fn(&mut TlsStream) + Send + 'static,
+    ) -> Self {
+        // NB: The server serves one client at a time, so `serve` never runs on two threads at once.
+        let serve = Mutex::new(serve);
+        let serve = move |stream: &mut TlsStream| serve.lock().unwrap_or_else(PoisonError::into_inner)(stream);
+        Self::start_serving(certificate, key, application_protocol, false, Arc::new(serve))
+    }
+
+    /// Starts a server that has `serve` speak to each client on a thread of its own, so that a client can hold several
+    /// connections to it at once.
+    pub fn start_serving_concurrently(
+        certificate: &str,
+        key: &str,
+        application_protocol: ApplicationProtocol,
+        serve: impl Fn(&mut TlsStream) + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_serving(certificate, key, application_protocol, true, Arc::new(serve))
+    }
+
+    /// How many connections the server has accepted.
+    pub fn connection_count(&self) -> usize {
+        self.connection_count.load(Ordering::Relaxed)
+    }
+
+    fn start_serving(
+        certificate: &str,
+        key: &str,
+        application_protocol: ApplicationProtocol,
+        serves_concurrently: bool,
+        serve: Arc<dyn Fn(&mut TlsStream) + Send + Sync + 'static>,
     ) -> Self {
         let offered_cipher_suites = Arc::new(Mutex::new(Vec::new()));
 
@@ -300,14 +358,16 @@ impl TlsServer {
         let port = listener.local_addr().expect("the address of the listener").port();
         let is_stopping = Arc::new(AtomicBool::new(false));
         let current_connection = Arc::new(Mutex::new(None));
+        let connection_count = Arc::new(AtomicUsize::new(0));
 
         let thread = {
             let is_stopping = is_stopping.clone();
             let current_connection = current_connection.clone();
+            let connection_count = connection_count.clone();
             // NB: The callback of the context reads the cipher suites through a pointer for as long as the thread runs.
             let offered_cipher_suites = offered_cipher_suites.clone();
             std::thread::spawn(move || {
-                let context = context;
+                let context = Arc::new(context);
                 let _offered_cipher_suites = offered_cipher_suites;
                 loop {
                     let Ok((connection, _)) = listener.accept() else {
@@ -316,21 +376,16 @@ impl TlsServer {
                     if is_stopping.load(Ordering::Relaxed) {
                         return;
                     }
+                    connection_count.fetch_add(1, Ordering::Relaxed);
                     let _ = connection.set_read_timeout(Some(SOCKET_TIMEOUT));
                     let _ = connection.set_write_timeout(Some(SOCKET_TIMEOUT));
-                    *current_connection.lock().unwrap_or_else(PoisonError::into_inner) = connection.try_clone().ok();
-
-                    // SAFETY: The connection is made and freed here, and its socket stays open meanwhile.
-                    unsafe {
-                        let ssl = SSL_new(context.0);
-                        SSL_set_fd(ssl, connection.as_raw_fd());
-                        // NB: A client that rejects the certificate closes the connection mid-handshake.
-                        if SSL_accept(ssl) == 1 {
-                            serve(&mut TlsStream { ssl });
-                            SSL_shutdown(ssl);
-                        }
-                        SSL_free(ssl);
+                    if serves_concurrently {
+                        let (context, serve) = (context.clone(), serve.clone());
+                        std::thread::spawn(move || serve_connection(&context, &connection, &*serve));
+                        continue;
                     }
+                    *current_connection.lock().unwrap_or_else(PoisonError::into_inner) = connection.try_clone().ok();
+                    serve_connection(&context, &connection, &*serve);
                     current_connection.lock().unwrap_or_else(PoisonError::into_inner).take();
                 }
             })
@@ -340,6 +395,7 @@ impl TlsServer {
             port,
             is_stopping,
             current_connection,
+            connection_count,
             offered_cipher_suites,
             thread: Some(thread),
         }

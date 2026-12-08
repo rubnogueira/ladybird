@@ -146,6 +146,8 @@ pub const CURLOPT_ACCEPT_ENCODING: StringOption = StringOption(10102);
 pub const CURLOPT_SSL_CTX_DATA: c_int = 10109;
 pub const CURLOPT_CLOSESOCKETDATA: c_int = 10209;
 pub const CURLOPT_CONNECT_ONLY: LongOption = LongOption(141);
+/// From Ladybird's patch to libcurl.
+pub const CURLOPT_COALESCE: LongOption = LongOption(333);
 pub const CURLOPT_HTTP_CONTENT_DECODING: LongOption = LongOption(158);
 pub const CURLOPT_RESOLVE: ListOption = ListOption(10203);
 pub const CURLOPT_PROXY_SSL_CIPHER_LIST: StringOption = StringOption(10259);

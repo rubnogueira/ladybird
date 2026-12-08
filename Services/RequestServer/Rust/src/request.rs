@@ -2670,6 +2670,19 @@ impl Request {
         self.set_string_option(CURLOPT_PROXY, &self.proxy_url());
     }
 
+    // RFC 9113, 9.1.1. Connection Reuse
+    // Connections that are made to an origin server, either directly or through a tunnel created using the CONNECT
+    // method, MAY be reused for requests with multiple different URI authority components. A connection can be reused
+    // as long as the origin server is authoritative.
+    // NB: libcurl only does so when the certificate of the connection covers the host of the request, and the host
+    //     resolves to the address the connection is to, and has the request go again over a connection of its own if
+    //     the server answers 421 Misdirected Request.
+    fn allow_connection_coalescing(&self) {
+        if self.server.options.curl_has_coalesce {
+            self.set_long_option(CURLOPT_COALESCE, 1);
+        }
+    }
+
     fn set_certificate_authorities(&self) {
         if let Some(certificate_path) = &self.server.options.certificate_path {
             self.set_string_option(CURLOPT_CAINFO, certificate_path.to_bytes());
@@ -2694,6 +2707,7 @@ impl Request {
         }
 
         self.set_url_options();
+        self.allow_connection_coalescing();
         if self.server.options.curl_has_connect_only_preconnect {
             // Leave the connection in the pool for the requests this connects ahead of. libcurl never reuses a
             // connection that a plain connect-only transfer made, which would leave a preconnect good for nothing but
@@ -2741,6 +2755,7 @@ impl Request {
         }
 
         self.set_url_options();
+        self.allow_connection_coalescing();
 
         // A burst of requests to a new origin would otherwise each open a connection, even if they could all multiplex
         // over one. The TLS handshake tells curl if a connection can multiplex. A plain HTTP connection only tells curl
