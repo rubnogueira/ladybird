@@ -193,6 +193,7 @@ pub const CURLMOPT_SOCKETFUNCTION: c_int = 20001;
 pub const CURLMOPT_SOCKETDATA: c_int = 10002;
 pub const CURLMOPT_TIMERFUNCTION: c_int = 20004;
 pub const CURLMOPT_TIMERDATA: c_int = 10005;
+pub const CURLMOPT_MAXCONNECTS: c_int = 6;
 pub const CURLMOPT_MAX_HOST_CONNECTIONS: c_int = 7;
 
 pub const CURL_POLL_IN: c_int = 1;
