@@ -13,8 +13,12 @@ endpoint RequestServerControl
     // the command line, where any local process could read it.
     set_top_level_site(Utf16String top_level_site) =|
 
-    // The client IDs let the UI process tell whose cookies a client may use.
-    connect_new_client(::RequestServer::IsPrivate is_private, ::RequestServer::SiteBinding site_binding) => (IPC::TransportHandle handle, int client_id)
+    // The client IDs let the UI process tell whose cookies a client may use. The UI process picks them, so that they are
+    // unique across all RequestServers, and makes the client's connection itself. It hands the other end to the client
+    // right away, without waiting for this process to start up: the client's messages wait in the connection until then.
+    // A bound client can be bound to a first site as it connects, as bind_client_to_site() does, and the binding is in
+    // place before this process handles anything the client sends.
+    connect_client(IPC::TransportHandle handle, int client_id, ::RequestServer::IsPrivate is_private, ::RequestServer::SiteBinding site_binding, Optional<Utf16String> top_level_site, Optional<Utf16String> frame_site, bool may_be_without_cross_site_ancestor, bool may_be_same_site) =|
 
     // Lets a bound client make requests for documents of frame_site under a top-level document of top_level_site. This
     // is synchronous, so the binding is in place before the UI process lets the client's process host such a document.

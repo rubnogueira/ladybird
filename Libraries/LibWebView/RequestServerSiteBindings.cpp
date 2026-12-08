@@ -225,11 +225,25 @@ ErrorOr<RequestServerClientConnection> RequestServerSiteBindings::connect_client
     auto session = m_session.strong_ref();
     VERIFY(session);
 
-    auto connection = TRY(RequestServerManager::the().connect_new_client(instance, *session, RequestServer::SiteBinding::Bound));
+    // NB: The client is bound to the first of its sites as it connects, without waiting for a RequestServer that may still
+    //     be starting up, and to the others as before.
+    Optional<Site> first_site;
+    if (top_level_site.has_value()) {
+        for (auto const& site : m_sites) {
+            if (site.top_level_site == *top_level_site) {
+                first_site = site;
+                break;
+            }
+        }
+    }
+    auto client_site = first_site.map([](Site const& site) -> RequestServerClientSite {
+        return RequestServerClientSite { .top_level_site = site.top_level_site, .frame_site = site.frame_site, .may_be_without_cross_site_ancestor = site.may_be_without_cross_site_ancestor, .may_be_same_site = site.may_be_same_site };
+    });
+    auto connection = TRY(RequestServerManager::the().connect_new_client(instance, *session, RequestServer::SiteBinding::Bound, move(client_site)));
     if (top_level_site.has_value()) {
         m_site_client_ids.set(*top_level_site, connection.client_id);
         for (auto const& site : m_sites) {
-            if (site.top_level_site == *top_level_site)
+            if (site.top_level_site == *top_level_site && (!first_site.has_value() || site != *first_site))
                 send(site);
         }
     } else {

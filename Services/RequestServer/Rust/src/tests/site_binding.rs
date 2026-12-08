@@ -7,6 +7,7 @@
 use libhttp_rust::cache::CacheMode;
 
 use super::harness::{TestClient, TestService, default_options, network_isolation_key, run_test, start_request};
+use crate::ipc_types::RequestServer_IsPrivate;
 use crate::ipc_types::{
     HTTP_CacheMode, HTTP_Cookie_IncludeCredentials, HTTP_Cookie_SameSiteContext, HTTP_Cookie_SameSiteStatus,
     HTTP_NetworkIsolationKey, RequestServer_SiteBinding, Requests_NetworkError, request_server, request_server_control,
@@ -270,5 +271,49 @@ fn site_of_a_request_server_is_refused_after_a_client_connects() {
             fetch(&mut client, 2, "http://127.0.0.1:2/", key).await,
             Some(Requests_NetworkError::UnableToConnect)
         );
+    });
+}
+
+// A client can be bound to its first site as it connects, which the UI process does without waiting for the service to
+// start up. The binding is in place before the service handles anything that the client sends.
+#[test]
+fn client_bound_as_it_connects_uses_the_network_isolation_key_of_its_site_at_once() {
+    run_test(default_options(), async |mut service| {
+        let mut client = service.connect_client_bound_to(
+            RequestServer_SiteBinding::Bound,
+            RequestServer_IsPrivate::No,
+            Some(("https://a.example", Some("https://a.example"))),
+        );
+        // NB: Port 2 has no listener, so a request the client may make fails to connect, and one it may not make fails
+        //     before that.
+        let key = network_isolation_key("https://a.example", Some("https://a.example"));
+        assert_eq!(
+            fetch(&mut client, 1, "http://localhost:2/", key).await,
+            Some(Requests_NetworkError::UnableToConnect)
+        );
+        let key = network_isolation_key("https://b.example", Some("https://b.example"));
+        assert_ne!(
+            fetch(&mut client, 2, "http://localhost:2/", key).await,
+            Some(Requests_NetworkError::UnableToConnect)
+        );
+    });
+}
+
+#[test]
+fn client_id_in_use_is_refused() {
+    run_test(default_options(), async |mut service| {
+        let _first = service.connect_client(RequestServer_SiteBinding::Unrestricted).await;
+        let (_transport, handle) = libipc_rust::transport::Transport::create_paired().expect("a connection");
+        service.post(request_server_control::messages::ConnectClient {
+            handle: crate::ipc_types::IPC_TransportHandle(handle),
+            client_id: 1,
+            is_private: RequestServer_IsPrivate::No,
+            site_binding: RequestServer_SiteBinding::Unrestricted,
+            top_level_site: None,
+            frame_site: None,
+            may_be_without_cross_site_ancestor: false,
+            may_be_same_site: false,
+        });
+        service.wait_until_closed().await;
     });
 }

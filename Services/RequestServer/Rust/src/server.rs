@@ -38,10 +38,9 @@ use crate::debug::{REQUESTSERVER_DEBUG, REQUESTSERVER_WIRE_DEBUG};
 use crate::dns::{DnsSettings, Resolver};
 use crate::ipc_types::{
     AK_Duration, HTTP_Cookie_IncludeCredentials, HTTP_Cookie_PartitionContext, HTTP_Header, HTTP_Proxy, HTTP_ProxyType,
-    IPC_TransportHandle, RequestServer_IsPrivate, RequestServer_RequestType, RequestServer_SiteBinding,
-    Requests_CacheAccessBucket, Requests_CacheSizes, Requests_ExportedRequest, Requests_NetworkError,
-    Requests_RequestTimingInfo, URL_URL, UnixDateTime, request_client, request_server, request_server_control,
-    request_server_control_client,
+    RequestServer_IsPrivate, RequestServer_RequestType, RequestServer_SiteBinding, Requests_CacheAccessBucket,
+    Requests_CacheSizes, Requests_ExportedRequest, Requests_NetworkError, Requests_RequestTimingInfo, URL_URL,
+    UnixDateTime, request_client, request_server, request_server_control, request_server_control_client,
 };
 use crate::network_usage::NetworkUsageMonitor;
 use crate::request::{FetchParameters, Request, RequestRef, TransferLeaseKey, build_curl_resolve_list};
@@ -439,9 +438,7 @@ impl Server {
 
     fn handle_control_message(self: &Rc<Self>, message: request_server_control::Message) {
         use request_server_control::Message;
-        use request_server_control::messages::{
-            BindClientToSiteResponse, ConnectNewClientResponse, TrustCertificateResponse,
-        };
+        use request_server_control::messages::{BindClientToSiteResponse, TrustCertificateResponse};
 
         match message {
             Message::SetTopLevelSite(message) => {
@@ -455,25 +452,27 @@ impl Server {
                 }
                 *self.process_top_level_site.borrow_mut() = Some(message.top_level_site);
             }
-            Message::ConnectNewClient(new_client) => {
-                let (transport, handle) = match Transport::create_paired() {
-                    Ok(pair) => pair,
+            Message::ConnectClient(new_client) => {
+                let client_id = new_client.client_id;
+                if client_id <= 0 || self.clients.borrow().contains_key(&client_id) {
+                    self.control_did_misbehave("connect_client: a client ID that is not positive, or in use");
+                    return;
+                }
+                // NB: The UI process waits for nothing, so a client that can't be connected is only left without
+                //     answers. Its process notices once its connection closes, as the client's end goes away here.
+                let transport = match Transport::from_handle(new_client.handle.0) {
+                    Ok(transport) => transport,
                     Err(error) => {
-                        ak::warnln!("RequestServer: Failed to create client socket: {error}");
-                        // NB: The UI process is blocked on the response and there is no handle to send, so close the
-                        //     connection to unblock it.
-                        self.control.close();
+                        ak::warnln!("RequestServer: Failed to take over the connection of a client: {error}");
                         return;
                     }
                 };
                 let is_private = new_client.is_private == RequestServer_IsPrivate::Yes;
                 let Some((multi, websocket_multi)) = self.multis_for(is_private) else {
                     ak::warnln!("RequestServer: Failed to create the multi handles of a client");
-                    // NB: As above, close the connection to unblock the UI process.
-                    self.control.close();
+                    transport.close();
                     return;
                 };
-                let client_id = self.allocate_client_id();
 
                 if is_private {
                     self.private_client_count.set(self.private_client_count.get() + 1);
@@ -488,13 +487,16 @@ impl Server {
                     self.resolver_for(is_private),
                     self.this.clone(),
                 );
+                if let Some(top_level_site) = new_client.top_level_site {
+                    client.bind_to_site(
+                        top_level_site,
+                        new_client.frame_site,
+                        new_client.may_be_without_cross_site_ancestor,
+                        new_client.may_be_same_site,
+                    );
+                }
                 listen_for_arrivals(&client.transport, self.arrivals.clone(), Some(client_id));
                 self.clients.borrow_mut().insert(client_id, client);
-
-                self.post_to_control(ConnectNewClientResponse {
-                    handle: IPC_TransportHandle(handle),
-                    client_id,
-                });
             }
             Message::BindClientToSite(binding) => {
                 // A client that has disconnected meanwhile needs no binding.
@@ -750,9 +752,9 @@ impl Server {
             }
             Message::SetPerformanceMonitorEnabled(message) => self.set_performance_monitor_enabled(message.enabled),
             // Only this side answers.
-            Message::ConnectNewClientResponse(_)
-            | Message::BindClientToSiteResponse(_)
-            | Message::TrustCertificateResponse(_) => self.control_did_misbehave("Unexpected response"),
+            Message::BindClientToSiteResponse(_) | Message::TrustCertificateResponse(_) => {
+                self.control_did_misbehave("Unexpected response");
+            }
         }
     }
 
@@ -1292,17 +1294,6 @@ impl Server {
 
     /// Picks a random ID for a new client. The UI process tells the clients of all of its RequestServers apart by ID,
     /// so the IDs have to be unlikely to collide across processes.
-    fn allocate_client_id(&self) -> i32 {
-        loop {
-            let mut bytes = [0; 4];
-            getrandom::fill(&mut bytes).expect("the system has random bytes to give");
-            let client_id = i32::from_ne_bytes(bytes) & i32::MAX;
-            if client_id != 0 && !self.clients.borrow().contains_key(&client_id) {
-                return client_id;
-            }
-        }
-    }
-
     /// Drops a client whose connection is over. The UI process is told once the `Client` itself is dropped, which is
     /// right away unless a request that another client adopted keeps it alive.
     fn client_disconnected(&self, client_id: i32) {

@@ -186,44 +186,49 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
 
     auto connection = TRY(connect_new_client(instance, instance.session(), RequestServer::SiteBinding::Unrestricted));
     auto transport = TRY(connection.handle.create_transport());
-    auto ui_client = make_ref_counted<Requests::RequestClient>(move(transport));
+    auto ui_client = make_ref_counted<Requests::RequestClient>(move(transport), connection.client_id);
     instance.m_ui_client = move(ui_client);
 
     return {};
 }
 
-ErrorOr<RequestServerClientConnection> RequestServerManager::connect_new_client(RequestServerInstance& instance, BrowsingSession& session, RequestServer::SiteBinding site_binding)
+ErrorOr<RequestServerClientConnection> RequestServerManager::connect_new_client(RequestServerInstance& instance, BrowsingSession& session, RequestServer::SiteBinding site_binding, Optional<RequestServerClientSite> site)
 {
     auto is_private = session.is_private() == IsPrivate::Yes ? RequestServer::IsPrivate::Yes : RequestServer::IsPrivate::No;
 
-    // Random client IDs can collide across RequestServers. The UI identifies clients by ID alone, so retry collisions.
-    for (size_t attempt = 0; attempt < 8; ++attempt) {
-        auto response = send_sync_to_helper<Messages::RequestServerControl::ConnectNewClient>(instance.control_client(), is_private, site_binding);
-        if (!response || response->client_id() < 0)
-            return Error::from_string_literal("Failed to connect to RequestServer");
+    // The UI identifies clients by ID alone, so it picks IDs that no client of any RequestServer has.
+    int client_id = 0;
+    while (client_id <= 0 || Application::the().session_for_request_server_client(client_id))
+        client_id = static_cast<int>(get_random_uniform(NumericLimits<int>::max()));
 
-        auto client_id = response->client_id();
-        if (Application::the().session_for_request_server_client(client_id))
-            continue;
+    // NB: Nothing here waits for the RequestServer, which may still be starting up, as it is when the UI process launched
+    //     it for a navigation that is about to start. That took the UI process 60-110 ms on every first visit to a site.
+    //     The client's messages wait in the connection until the RequestServer takes its end over, and the site that it
+    //     is bound to comes with that end, so the binding is in place before the RequestServer handles any of them.
+    auto channel = TRY(IPC::TransportHandle::create_pair());
+    instance.control_client().async_connect_client(move(channel.first), client_id, is_private, site_binding,
+        site.map([](auto const& site) { return site.top_level_site; }),
+        site.has_value() ? site->frame_site : Optional<Utf16String> {},
+        site.has_value() && site->may_be_without_cross_site_ancestor,
+        site.has_value() && site->may_be_same_site);
 
-        Application::the().did_connect_request_server_client(client_id, session, site_binding);
-        if (site_binding != RequestServer::SiteBinding::Unrestricted) {
-            instance.m_client_ids.set(client_id);
-            instance.m_idle_timer = nullptr;
-        }
-        return RequestServerClientConnection { .handle = response->take_handle(), .client_id = client_id };
+    Application::the().did_connect_request_server_client(client_id, session, site_binding);
+    if (site_binding != RequestServer::SiteBinding::Unrestricted) {
+        instance.m_client_ids.set(client_id);
+        instance.m_idle_timer = nullptr;
     }
-    return Error::from_string_literal("RequestServer keeps handing out client IDs that are in use");
+    return RequestServerClientConnection { .handle = move(channel.second), .client_id = client_id };
 }
 
 ErrorOr<RequestServerClientConnection> RequestServerManager::connect_navigation_client(BrowsingSession& session, Optional<NavigationRequestSites> const& sites, Optional<u64> performance_owner)
 {
     auto instance = sites.has_value() ? TRY(instance_for_site(session, sites->top_level_site)) : TRY(browser_instance(session));
-    auto connection = TRY(connect_new_client(*instance, session, RequestServer::SiteBinding::Bound));
     // NB: The UI process builds the network isolation keys and same-site contexts of its navigation requests itself, so
     //     its navigation clients get every grant.
-    if (sites.has_value() && !send_sync_to_helper<Messages::RequestServerControl::BindClientToSite>(instance->control_client(), connection.client_id, sites->top_level_site, sites->frame_site, true, true))
-        return Error::from_string_literal("Failed to bind a navigation client to its sites");
+    auto site = sites.map([](auto const& sites) -> RequestServerClientSite {
+        return RequestServerClientSite { .top_level_site = sites.top_level_site, .frame_site = sites.frame_site, .may_be_without_cross_site_ancestor = true, .may_be_same_site = true };
+    });
+    auto connection = TRY(connect_new_client(*instance, session, RequestServer::SiteBinding::Bound, move(site)));
     instance->m_navigation_clients.set(connection.client_id, { sites.map([](auto const& sites) { return sites.top_level_site; }), performance_owner });
     return connection;
 }

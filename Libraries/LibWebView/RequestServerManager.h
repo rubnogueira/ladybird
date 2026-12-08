@@ -34,6 +34,14 @@ struct NavigationRequestSites {
     bool operator==(NavigationRequestSites const&) const = default;
 };
 
+// A site that a new client is bound to as it connects, as RequestServerControl::bind_client_to_site() would bind it.
+struct RequestServerClientSite {
+    Utf16String top_level_site;
+    Optional<Utf16String> frame_site;
+    bool may_be_without_cross_site_ancestor { false };
+    bool may_be_same_site { false };
+};
+
 // One RequestServer process. The UI process speaks its control endpoint and holds a data client of its own on it, and
 // hands out the data clients of the renderers and workers it serves.
 class WEBVIEW_API RequestServerInstance
@@ -112,7 +120,7 @@ public:
     RefPtr<RequestServerInstance> instance_for_client(int client_id);
     void for_each_instance(Function<IterationDecision(RequestServerInstance&)> const&);
 
-    ErrorOr<RequestServerClientConnection> connect_new_client(RequestServerInstance&, BrowsingSession&, RequestServer::SiteBinding);
+    ErrorOr<RequestServerClientConnection> connect_new_client(RequestServerInstance&, BrowsingSession&, RequestServer::SiteBinding, Optional<RequestServerClientSite> = {});
 
     // Connects a client for the requests of a navigation the UI process fetches, bound to the given sites, or to none on
     // the session's RequestServer with no site.

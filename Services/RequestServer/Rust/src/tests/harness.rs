@@ -25,7 +25,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use crate::curl_sys::{CURL_GLOBAL_DEFAULT, CURLE_OK, curl_global_init};
 use crate::ipc_types::{
     AK_Duration, HTTP_CacheMode, HTTP_Cookie_IncludeCredentials, HTTP_Cookie_SameSiteContext,
-    HTTP_Cookie_SameSiteStatus, HTTP_Header, HTTP_NetworkIsolationKey, RequestServer_IsPrivate,
+    HTTP_Cookie_SameSiteStatus, HTTP_Header, HTTP_NetworkIsolationKey, IPC_TransportHandle, RequestServer_IsPrivate,
     RequestServer_SiteBinding, Requests_CertificateError, Requests_NetworkError, URL_URL, UnixDateTime, request_client,
     request_server, request_server_control, request_server_control_client,
 };
@@ -242,6 +242,8 @@ impl<Message, Response> Drop for Connection<Message, Response> {
 /// The UI process, as the service sees it.
 pub struct TestService {
     connection: Connection<request_server_control_client::Message, request_server_control::Message>,
+    /// The UI process picks the IDs of the clients.
+    next_client_id: i32,
 }
 
 impl TestService {
@@ -253,6 +255,7 @@ impl TestService {
                 request_server_control_client::Message::decode,
                 request_server_control::Message::decode,
             ),
+            next_client_id: 1,
         }
     }
 
@@ -374,23 +377,31 @@ impl TestService {
         site_binding: RequestServer_SiteBinding,
         is_private: RequestServer_IsPrivate,
     ) -> TestClient {
-        self.post(request_server_control::messages::ConnectNewClient {
+        self.connect_client_bound_to(site_binding, is_private, None)
+    }
+
+    /// Connects a client that is bound to a top-level site and a frame site as it connects, if any are given.
+    pub fn connect_client_bound_to(
+        &mut self,
+        site_binding: RequestServer_SiteBinding,
+        is_private: RequestServer_IsPrivate,
+        site: Option<(&str, Option<&str>)>,
+    ) -> TestClient {
+        let (transport, handle) = Transport::create_paired().expect("a connection for the client");
+        let client_id = self.next_client_id;
+        self.next_client_id += 1;
+        self.post(request_server_control::messages::ConnectClient {
+            handle: IPC_TransportHandle(handle),
+            client_id,
             is_private,
             site_binding,
+            top_level_site: site.map(|(top_level_site, _)| top_level_site.into()),
+            frame_site: site.and_then(|(_, frame_site)| frame_site.map(Into::into)),
+            may_be_without_cross_site_ancestor: site.is_some(),
+            may_be_same_site: site.is_some(),
         });
-        let response = self
-            .connection
-            .wait_for(|received| match received {
-                Received::Response(request_server_control::Message::ConnectNewClientResponse(response)) => {
-                    Some(response)
-                }
-                _ => None,
-            })
-            .await;
-
-        let transport = Transport::from_handle(response.handle.0).expect("a transport for the client");
         TestClient {
-            id: response.client_id,
+            id: client_id,
             requests: RequestBookkeeping::default(),
             connection: Connection::new(
                 transport,
