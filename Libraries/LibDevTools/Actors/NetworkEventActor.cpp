@@ -340,8 +340,10 @@ void NetworkEventActor::get_event_timings(Message const& message)
     };
 
     // The HAR timings, in milliseconds: http://www.softwareishard.com/blog/har-12-spec/#timings
-    // NB: The time spent waiting for a connection is the time before the name lookup starts.
-    auto blocked_time = phase_in_milliseconds(0, timing_info.domain_lookup_start_microseconds);
+    // NB: The request is blocked for as long as it waits to reach the network, other than for its name lookup: before
+    //     that lookup starts, and after it ends, for its cookies, or for a connection.
+    auto blocked_time = phase_in_milliseconds(0, timing_info.domain_lookup_start_microseconds)
+        + phase_in_milliseconds(timing_info.domain_lookup_end_microseconds, timing_info.connect_start_microseconds);
     auto dns_time = phase_in_milliseconds(timing_info.domain_lookup_start_microseconds, timing_info.domain_lookup_end_microseconds);
     // NB: The connect time includes the time of the TLS handshake, which ssl also gives on its own.
     auto connect_time = phase_in_milliseconds(timing_info.connect_start_microseconds, timing_info.connect_end_microseconds);

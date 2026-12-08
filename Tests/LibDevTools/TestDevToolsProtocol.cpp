@@ -5812,6 +5812,22 @@ TEST_CASE(network_event_reports_event_timings)
     EXPECT_EQ(reused_timings.get_integer<i64>("connect"sv).value(), 0);
     EXPECT_EQ(reused_timings.get_integer<i64>("wait"sv).value(), 50);
 
+    // The wait between the name lookup and the connection, for the request's cookies or for a free connection, is
+    // blocked time too.
+    auto waiting_request = make_binary_post_request();
+    waiting_request.request_id = 110;
+    session->delegate.on_network_request_started(move(waiting_request));
+    network_actor = read_resource(client, "network-event"sv).get_string("actor"sv).release_value();
+    auto waiting_timing_info = timing_info;
+    waiting_timing_info.connect_start_microseconds = 15'000;
+    session->delegate.on_network_request_finished({ .request_id = 110, .body_size = 3, .timing_info = waiting_timing_info, .network_error = {} });
+    (void)read_resource(client, "network-event"sv, "resources-updated-array"sv);
+
+    auto waiting_timings = client.request(network_actor, "getEventTimings"sv).get_object("timings"sv).release_value();
+    EXPECT_EQ(waiting_timings.get_integer<i64>("blocked"sv).value(), 7);
+    EXPECT_EQ(waiting_timings.get_integer<i64>("dns"sv).value(), 8);
+    EXPECT_EQ(waiting_timings.get_integer<i64>("connect"sv).value(), 25);
+
     // A request without an end counts as sent once it starts, so its wait does not take in the earlier phases.
     auto unsent_request = make_binary_post_request();
     unsent_request.request_id = 102;

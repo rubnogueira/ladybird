@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use libipc_rust::wire::ByteString;
 
@@ -16,6 +17,11 @@ use crate::ipc_types::{RequestServer_SiteBinding, request_client, request_server
 
 /// Answers every A query with 127.0.0.1 and every other query with no records. Counts the queries it gets.
 fn start_udp_dns_server() -> (u16, Arc<AtomicUsize>) {
+    start_udp_dns_server_answering_after(Duration::ZERO)
+}
+
+/// Like start_udp_dns_server(), but answers each query only after the delay, as a DNS server far away would.
+pub(super) fn start_udp_dns_server_answering_after(delay: Duration) -> (u16, Arc<AtomicUsize>) {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("a UDP port");
     let port = socket.local_addr().unwrap().port();
     let received = Arc::new(AtomicUsize::new(0));
@@ -47,6 +53,7 @@ fn start_udp_dns_server() -> (u16, Arc<AtomicUsize>) {
             if is_a {
                 response.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
             }
+            std::thread::sleep(delay);
             let _ = socket.send_to(&response, peer);
         }
     });

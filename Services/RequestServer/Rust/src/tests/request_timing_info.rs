@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use libipc_rust::wire::{Decoder, Encoder};
+use libipc_rust::wire::{ByteString, Decoder, Encoder};
 
+use super::dns_over_udp::start_udp_dns_server_answering_after;
 use super::harness::{TestHttpServer, TestService, default_options, run_test, start_request};
 use crate::ipc_types::{
     HTTP_Cookie_IncludeCredentials, RequestServer_SiteBinding, Requests_ALPNHttpVersion, Requests_NetworkError,
-    Requests_RequestTimingInfo, request_server,
+    Requests_RequestTimingInfo, request_server, request_server_control,
 };
 
 struct FinishedRequest {
@@ -26,6 +27,11 @@ struct FinishedRequest {
 
 /// Fetches a small response from a local HTTP server.
 async fn fetch(service: &mut TestService) -> FinishedRequest {
+    fetch_from_host(service, "127.0.0.1").await
+}
+
+/// Fetches a small response from a local HTTP server, through the given name for it.
+async fn fetch_from_host(service: &mut TestService, host: &str) -> FinishedRequest {
     let server = TestHttpServer::start(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: text/plain\r\n\
@@ -41,7 +47,7 @@ async fn fetch(service: &mut TestService) -> FinishedRequest {
     let started_at = Instant::now();
     client.post(request_server::messages::StartRequest {
         include_credentials: HTTP_Cookie_IncludeCredentials::No,
-        ..start_request(1, &server.url("/resource"))
+        ..start_request(1, &format!("http://{host}:{}/resource", server.port()))
     });
     let finished = client.wait_for_request_finished(1).await;
 
@@ -69,7 +75,7 @@ fn request_timing_info_rejects_invalid_alpn_version() {
     assert!(decoder.decode::<Requests_RequestTimingInfo>().is_err());
 }
 
-// Every timing phase is an offset from the start of the transfer, so they must be ordered and none may exceed the
+// Every timing phase is an offset from the start of the request, so they must be ordered and none may exceed the
 // wall-clock time the request took.
 #[test]
 fn timing_phases_are_ordered_and_bounded_by_the_request_duration() {
@@ -80,7 +86,7 @@ fn timing_phases_are_ordered_and_bounded_by_the_request_duration() {
         let timing = finished.timing_info;
         assert!(timing.domain_lookup_start_microseconds >= 0);
         assert!(timing.domain_lookup_end_microseconds >= timing.domain_lookup_start_microseconds);
-        assert_eq!(timing.connect_start_microseconds, timing.domain_lookup_end_microseconds);
+        assert!(timing.connect_start_microseconds >= timing.domain_lookup_end_microseconds);
         assert!(timing.connect_end_microseconds >= timing.connect_start_microseconds);
         assert!(timing.request_start_microseconds >= timing.connect_end_microseconds);
         assert!(timing.request_end_microseconds >= timing.request_start_microseconds);
@@ -146,5 +152,31 @@ fn request_ends_before_the_server_answers() {
             i128::from(timing.response_start_microseconds - timing.request_end_microseconds)
                 >= SERVER_DELAY.as_micros() as i128
         );
+    });
+}
+
+// The service looks the host up itself before curl's transfer starts, so the lookup has to be part of the timing info,
+// rather than leaving the DNS phase empty and the connection seeming to start as soon as the request does.
+#[test]
+fn timing_info_includes_the_dns_lookup() {
+    const LOOKUP_DELAY: Duration = Duration::from_millis(200);
+
+    let (dns_port, _) = start_udp_dns_server_answering_after(LOOKUP_DELAY);
+    run_test(default_options(), async move |mut service| {
+        service.post(request_server_control::messages::SetDnsServer {
+            host_or_address: ByteString(b"127.0.0.1".to_vec()),
+            port: dns_port,
+            use_tls: false,
+            validate_dnssec_locally: false,
+        });
+        let finished = fetch_from_host(&mut service, "far-away-dns.test").await;
+        assert_eq!(finished.network_error, None);
+
+        let timing = finished.timing_info;
+        let delay = i64::try_from(LOOKUP_DELAY.as_micros()).unwrap();
+        assert!(timing.domain_lookup_end_microseconds - timing.domain_lookup_start_microseconds >= delay);
+        assert!(timing.connect_start_microseconds >= timing.domain_lookup_end_microseconds);
+        assert!(timing.request_start_microseconds >= delay);
+        assert!(i128::from(timing.response_end_microseconds) <= finished.elapsed.as_micros() as i128);
     });
 }

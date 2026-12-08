@@ -368,6 +368,14 @@ pub struct Request {
     cache_entry_was_revalidated: bool,
     wait_for_cache_timer: Option<tokio::task::JoinHandle<()>>,
     started_waiting_for_cache_at: Option<Instant>,
+    /// When the request started, which its timing info is measured from.
+    started_at: Instant,
+    /// When the request's own lookup of its host started and ended. curl looks up nothing, since the request pins its
+    /// host to the addresses that this lookup found.
+    dns_lookup_started_at: Option<Instant>,
+    dns_lookup_ended_at: Option<Instant>,
+    /// When curl's transfer started, which curl's timing info is measured from.
+    transfer_started_at: Option<Instant>,
     /// The file holding the body of a cached response, which the client reads directly.
     transferred_body_file: Option<CacheEntryBodyFile>,
     request_start_time: HttpTime,
@@ -836,6 +844,10 @@ impl Request {
                 cache_entry_was_revalidated: false,
                 wait_for_cache_timer: None,
                 started_waiting_for_cache_at: None,
+                started_at: Instant::now(),
+                dns_lookup_started_at: None,
+                dns_lookup_ended_at: None,
+                transfer_started_at: None,
                 transferred_body_file: None,
                 request_start_time: HttpTime::now(),
                 export: None,
@@ -2477,6 +2489,8 @@ impl Request {
         let host = self.connect_host().to_owned();
         let (this, resolver, options) = (self.this.clone(), self.resolver.clone(), self.server.lookup_options());
         self.mark_lifecycle_event(LifecycleEvent::DnsStarted);
+        self.dns_lookup_started_at = Some(Instant::now());
+        self.dns_lookup_ended_at = None;
         tokio::task::spawn_local(async move {
             let result = resolver.lookup(&host, options).await;
             let Some(this) = this.upgrade() else {
@@ -2484,6 +2498,7 @@ impl Request {
             };
             let mut request = this.borrow_mut();
             request.mark_lifecycle_event(LifecycleEvent::DnsCompleted);
+            request.dns_lookup_ended_at = Some(Instant::now());
             if request.state != State::DnsLookup {
                 return;
             }
@@ -2621,6 +2636,7 @@ impl Request {
         self.server
             .register_transfer(easy.as_ptr(), Transfer::Request(self.this.clone()));
         self.mark_lifecycle_event(LifecycleEvent::CurlAdded);
+        self.transfer_started_at = Some(Instant::now());
         self.multi.add(&easy);
         self.easy_is_in_multi = true;
     }
@@ -3428,16 +3444,29 @@ impl Request {
 
         let get_timing_info = |info| easy.offset_info(info).unwrap_or(0);
 
-        // Every value is measured from the start of this transfer, so they are offsets along one timeline rather than
-        // durations to add up.
-        let queue_end_time = get_timing_info(CURLINFO_QUEUE_TIME_T);
-        let domain_lookup_end_time = get_timing_info(CURLINFO_NAMELOOKUP_TIME_T);
-        let connect_end_time = get_timing_info(CURLINFO_CONNECT_TIME_T);
-        let secure_connect_end_time = get_timing_info(CURLINFO_APPCONNECT_TIME_T);
-        let request_start_time = get_timing_info(CURLINFO_PRETRANSFER_TIME_T);
-        let request_end_time = get_timing_info(CURLINFO_POSTTRANSFER_TIME_T);
-        let response_start_time = get_timing_info(CURLINFO_STARTTRANSFER_TIME_T);
-        let response_end_time = get_timing_info(CURLINFO_TOTAL_TIME_T);
+        // Every value is an offset from the start of this request, along one timeline, rather than a duration to add up.
+        let offset_of = |time: Instant| {
+            i64::try_from(time.saturating_duration_since(self.started_at).as_micros()).unwrap_or(i64::MAX)
+        };
+
+        // curl measures from the start of its transfer, which comes after this request's own DNS lookup and the
+        // retrieval of its cookies, so its values are moved along by that much.
+        let transfer_start_time = self.transfer_started_at.map_or(0, offset_of);
+        // NB: A phase that did not happen, such as the connection for a request on a reused connection, stays at 0.
+        let get_transfer_timing_info = |info| match get_timing_info(info) {
+            0 => 0,
+            offset => transfer_start_time + offset,
+        };
+
+        let queue_end_time = get_transfer_timing_info(CURLINFO_QUEUE_TIME_T);
+        // NB: curl looks up nothing itself, since the request pins its host to the addresses that the service found.
+        let curl_domain_lookup_end_time = get_transfer_timing_info(CURLINFO_NAMELOOKUP_TIME_T);
+        let connect_end_time = get_transfer_timing_info(CURLINFO_CONNECT_TIME_T);
+        let raw_secure_connect_end_time = get_timing_info(CURLINFO_APPCONNECT_TIME_T);
+        let request_start_time = get_transfer_timing_info(CURLINFO_PRETRANSFER_TIME_T);
+        let request_end_time = get_transfer_timing_info(CURLINFO_POSTTRANSFER_TIME_T);
+        let response_start_time = get_transfer_timing_info(CURLINFO_STARTTRANSFER_TIME_T);
+        let response_end_time = get_transfer_timing_info(CURLINFO_TOTAL_TIME_T);
         let encoded_body_size = get_timing_info(CURLINFO_SIZE_DOWNLOAD_T);
 
         let http_version = easy.long_info(CURLINFO_HTTP_VERSION).unwrap_or(0);
@@ -3451,12 +3480,16 @@ impl Request {
         };
 
         // APPCONNECT is 0 without a TLS handshake, in which case the connection is established once TCP connects.
-        let used_tls = secure_connect_end_time != 0;
+        let used_tls = raw_secure_connect_end_time != 0;
+        let secure_connect_end_time = get_transfer_timing_info(CURLINFO_APPCONNECT_TIME_T);
+
+        let domain_lookup_start_time = self.dns_lookup_started_at.map_or(queue_end_time, offset_of);
+        let domain_lookup_end_time = self.dns_lookup_ended_at.map_or(curl_domain_lookup_end_time, offset_of);
 
         Requests_RequestTimingInfo {
-            domain_lookup_start_microseconds: queue_end_time,
+            domain_lookup_start_microseconds: domain_lookup_start_time,
             domain_lookup_end_microseconds: domain_lookup_end_time,
-            connect_start_microseconds: domain_lookup_end_time,
+            connect_start_microseconds: curl_domain_lookup_end_time,
             connect_end_microseconds: if used_tls {
                 secure_connect_end_time
             } else {
