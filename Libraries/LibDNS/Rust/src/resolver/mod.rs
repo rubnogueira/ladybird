@@ -398,6 +398,14 @@ impl Resolver {
         self.reset_connection(now);
     }
 
+    /// Connects to the configured server before any lookup needs it. Over TLS, the handshake takes a few round trips,
+    /// which the first lookup would otherwise wait for.
+    pub fn connect_ahead(&mut self, now: Instant) {
+        if self.server.is_some() {
+            let _ = self.ensure_link(LinkRole::Primary, now);
+        }
+    }
+
     /// How long the system resolver may take to answer, for tests that cannot wait for it.
     pub fn set_system_resolver_timeout(&mut self, timeout: Duration) {
         self.system_resolver_timeout = timeout;

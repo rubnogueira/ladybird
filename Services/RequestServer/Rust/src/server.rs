@@ -203,6 +203,9 @@ pub struct Server {
     /// the last of them is gone.
     default_resolver: RefCell<Weak<Resolver>>,
     private_resolver: RefCell<Weak<Resolver>>,
+    /// The default resolver, kept from when a DNS server is configured, so that its connection to the server is made
+    /// before the first request needs it rather than by it.
+    connected_ahead_resolver: RefCell<Option<Rc<Resolver>>>,
     /// The multi handles that the clients of a process for a top-level site share, for requests and for WebSockets,
     /// so that they share connections too. Private clients have their own, which go away with the last of them.
     default_multis: RefCell<Option<(Weak<Multi>, Weak<Multi>)>>,
@@ -628,9 +631,16 @@ impl Server {
                 }
                 *self.dns_settings.borrow_mut() = settings;
                 self.reset_resolvers();
+                // NB: Over TLS, the handshake with the server takes a few round trips. Each site has a RequestServer of
+                //     its own, so the first request of every site would wait for it. The private resolver connects when
+                //     a private client first needs it.
+                let resolver = self.resolver_for(false);
+                resolver.connect_ahead();
+                *self.connected_ahead_resolver.borrow_mut() = Some(resolver);
             }
             Message::SetUseSystemDns(_) => {
                 self.dns_settings.borrow_mut().server_hostname = None;
+                self.connected_ahead_resolver.borrow_mut().take();
                 self.reset_resolvers();
             }
             Message::ResolvedHostWithSystemResolver(resolved) => {
@@ -1524,6 +1534,7 @@ pub async fn run(control: Transport, options: Options) {
         dns_settings: RefCell::new(dns_settings),
         default_resolver: RefCell::default(),
         private_resolver: RefCell::default(),
+        connected_ahead_resolver: RefCell::default(),
         default_multis: RefCell::default(),
         private_multis: RefCell::default(),
         system_resolutions: RefCell::default(),

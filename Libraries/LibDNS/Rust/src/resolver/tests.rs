@@ -254,6 +254,35 @@ fn tls_lookups_wait_for_the_handshake() {
 }
 
 #[test]
+fn connecting_ahead_lets_the_first_lookup_go_out_at_once() {
+    let mut harness = Harness::tls("9.9.9.9");
+    harness.resolver.connect_ahead(harness.now);
+    harness.drain();
+    assert_eq!(harness.connects.len(), 1);
+    assert_eq!(harness.connects[0].kind, ConnectKind::Tls);
+    let connection = harness.connects[0].connection;
+    harness.connected(connection);
+
+    let lookup = harness.lookup("example.com");
+    assert_eq!(harness.connects.len(), 1);
+    let writes = harness.take_writes();
+    assert_eq!(writes.len(), 2);
+    for (connection, query) in writes {
+        let response = respond(unframe(&query), |_| {});
+        harness.receive(connection, &frame(&response));
+    }
+    assert_eq!(harness.addresses(lookup).len(), 2);
+}
+
+#[test]
+fn connecting_ahead_without_a_server_does_nothing() {
+    let mut harness = Harness::new(None);
+    harness.resolver.connect_ahead(harness.now);
+    harness.drain();
+    assert!(harness.connects.is_empty());
+}
+
+#[test]
 fn tls_server_that_never_finishes_the_handshake_fails_lookups_without_blocking() {
     let mut harness = Harness::tls("9.9.9.9");
     let lookup = harness.lookup("example.com");

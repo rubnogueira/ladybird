@@ -348,6 +348,12 @@ impl Resolver {
         self.run_actions();
     }
 
+    /// Connects to the configured DNS server, if any, before a lookup needs it.
+    pub fn connect_ahead(&self) {
+        self.resolver.borrow_mut().connect_ahead(Instant::now());
+        self.run_actions();
+    }
+
     /// Looks up the addresses of a name.
     pub async fn lookup(&self, name: &str, options: LookupOptions) -> LookupOutcome {
         let (sender, receiver) = oneshot::channel();
