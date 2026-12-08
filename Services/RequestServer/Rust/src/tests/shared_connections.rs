@@ -11,10 +11,12 @@ use libhttp_rust::cache::CacheMode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::harness::{TestClient, TestService, default_options, network_isolation_key, run_test, start_request};
+use super::harness::{
+    TestClient, TestService, default_options, network_isolation_key, run_test, start_request, wire_url,
+};
 use crate::ipc_types::{
-    HTTP_CacheMode, HTTP_Cookie_IncludeCredentials, RequestServer_IsPrivate, RequestServer_SiteBinding, request_server,
-    request_server_control,
+    HTTP_CacheMode, HTTP_Cookie_IncludeCredentials, RequestServer_CacheLevel, RequestServer_IsPrivate,
+    RequestServer_SiteBinding, request_server, request_server_control,
 };
 
 const SITE: &str = "http://127.0.0.1";
@@ -144,5 +146,52 @@ fn private_clients_of_a_site_process_share_no_connections_with_others() {
         )
         .await;
         assert_eq!(connections, 2);
+    });
+}
+
+/// Connects ahead to the server, as a preconnect does, and waits for the connection to be made.
+async fn preconnect(client: &TestClient, request_id: u64, server: &KeepAliveServer) {
+    client.post(request_server::messages::EnsureConnection {
+        request_id,
+        url: wire_url(&server.url()),
+        cache_level: RequestServer_CacheLevel::CreateConnection,
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while server.connection_count.get() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.connection_count.get(), 1);
+    // NB: The connect-only transfer is done once the connection is made, which leaves the connection in the pool.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+}
+
+// A preconnect is only of use if the requests that it connects ahead of go over its connection.
+#[test]
+fn a_request_reuses_the_connection_of_a_preconnect() {
+    run_test(default_options(), async |mut service| {
+        service.post(request_server_control::messages::SetTopLevelSite {
+            top_level_site: SITE.into(),
+        });
+        let server = KeepAliveServer::start().await;
+        let mut client = connect_client_to_site(&mut service, RequestServer_IsPrivate::No).await;
+        preconnect(&client, 1, &server).await;
+        fetch(&mut client, 2, &server.url()).await;
+        assert_eq!(server.connection_count.get(), 1);
+    });
+}
+
+// The connection of a preconnect stays in the pool however many times the origin is connected to ahead.
+#[test]
+fn a_second_preconnect_reuses_the_connection_of_the_first() {
+    run_test(default_options(), async |mut service| {
+        service.post(request_server_control::messages::SetTopLevelSite {
+            top_level_site: SITE.into(),
+        });
+        let server = KeepAliveServer::start().await;
+        let mut client = connect_client_to_site(&mut service, RequestServer_IsPrivate::No).await;
+        preconnect(&client, 1, &server).await;
+        preconnect(&client, 2, &server).await;
+        fetch(&mut client, 3, &server.url()).await;
+        assert_eq!(server.connection_count.get(), 1);
     });
 }

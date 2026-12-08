@@ -48,6 +48,7 @@ pub fn default_options() -> Options {
         is_test_mode: false,
         resource_substitutions: None,
         curl_wakes_all_pending_transfers: false,
+        curl_has_connect_only_preconnect: true,
         wait_for_cache_timeout: WAIT_FOR_CACHE_TIMEOUT,
         maximum_wait_for_cache: MAXIMUM_WAIT_FOR_CACHE,
         revalidation_stall_timeout: REVALIDATION_STALL_TIMEOUT,

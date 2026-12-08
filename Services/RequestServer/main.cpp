@@ -64,6 +64,8 @@ struct RequestServerOptions {
     bool is_test_mode { false };
     // Whether libcurl wakes every transfer that waits for a connection once one can take more of them.
     bool curl_wakes_all_pending_transfers { false };
+    // Whether libcurl leaves the connection of a connect-only transfer in its pool for later transfers to reuse.
+    bool curl_has_connect_only_preconnect { false };
 
     // Guesses the MIME type of a file from its name. The bytes that it returns live as long as the process.
     RequestServerBytes (*guess_mime_type)(RequestServerBytes path) { nullptr };
@@ -211,6 +213,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         .is_test_mode = enable_test_mode,
 #ifdef LIBCURL_WAKES_ALL_PENDING_TRANSFERS
         .curl_wakes_all_pending_transfers = true,
+#endif
+#ifdef LIBCURL_HAS_CONNECT_ONLY_PRECONNECT
+        .curl_has_connect_only_preconnect = true,
 #endif
         .guess_mime_type = guess_mime_type,
         .sample_allocators = sample_allocators,

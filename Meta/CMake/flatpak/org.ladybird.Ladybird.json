@@ -687,6 +687,10 @@
         {
           "type": "patch",
           "path": "../vcpkg/overlay-ports/curl/wait-for-http2-stream-limit.patch"
+        },
+        {
+          "type": "patch",
+          "path": "../vcpkg/overlay-ports/curl/preconnect.patch"
         }
       ],
       "config-opts": [

@@ -182,6 +182,9 @@ pub const CURLINFO_APPCONNECT_TIME_T: OffsetInfo = OffsetInfo(0x60_0038);
 pub const CURLINFO_QUEUE_TIME_T: OffsetInfo = OffsetInfo(0x60_0041);
 pub const CURLINFO_POSTTRANSFER_TIME_T: OffsetInfo = OffsetInfo(0x60_0043);
 
+/// A value of CURLOPT_CONNECT_ONLY, from Ladybird's patch to libcurl, that leaves the connection in the pool.
+pub const CURL_CONNECT_ONLY_PRECONNECT: c_long = 3;
+
 pub const CURL_HTTP_VERSION_1_0: c_long = 1;
 pub const CURL_HTTP_VERSION_1_1: c_long = 2;
 pub const CURL_HTTP_VERSION_2_0: c_long = 3;

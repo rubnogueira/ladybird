@@ -2670,13 +2670,38 @@ impl Request {
         self.set_string_option(CURLOPT_PROXY, &self.proxy_url());
     }
 
+    fn set_certificate_authorities(&self) {
+        if let Some(certificate_path) = &self.server.options.certificate_path {
+            self.set_string_option(CURLOPT_CAINFO, certificate_path.to_bytes());
+        }
+
+        // Without explicitly using the OS Native CA cert store on Windows, https requests timeout with
+        // CURLE_PEER_FAILED_VERIFICATION
+        #[cfg(windows)]
+        self.set_long_option(CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
+    }
+
     fn handle_connect_state(&mut self) {
-        if !self.create_easy_handle() || !self.configure_certificate_verification() {
+        if !self.create_easy_handle() {
+            return;
+        }
+
+        // NB: libcurl only lets a request reuse a connection made with the same TLS configuration, so this has to
+        //     configure TLS just as handle_fetch_state() does.
+        self.set_certificate_authorities();
+        if !self.configure_certificate_verification() {
             return;
         }
 
         self.set_url_options();
-        self.set_long_option(CURLOPT_CONNECT_ONLY, 1);
+        if self.server.options.curl_has_connect_only_preconnect {
+            // Leave the connection in the pool for the requests this connects ahead of. libcurl never reuses a
+            // connection that a plain connect-only transfer made, which would leave a preconnect good for nothing but
+            // looking the host up.
+            self.set_long_option(CURLOPT_CONNECT_ONLY, CURL_CONNECT_ONLY_PRECONNECT);
+        } else {
+            self.set_long_option(CURLOPT_CONNECT_ONLY, 1);
+        }
 
         // Pre-populate the multi's hostcache so libcurl skips its threaded resolver entirely.
         let url_host = self.url.serialized_host().unwrap_or_default().to_owned();
@@ -2702,15 +2727,7 @@ impl Request {
             return;
         }
 
-        if let Some(certificate_path) = &self.server.options.certificate_path {
-            self.set_string_option(CURLOPT_CAINFO, certificate_path.to_bytes());
-        }
-
-        // Without explicitly using the OS Native CA cert store on Windows, https requests timeout with
-        // CURLE_PEER_FAILED_VERIFICATION
-        #[cfg(windows)]
-        self.set_long_option(CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
-
+        self.set_certificate_authorities();
         if !self.configure_certificate_verification() {
             return;
         }
