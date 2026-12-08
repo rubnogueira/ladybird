@@ -254,6 +254,8 @@ Application::~Application()
 
     if (m_compositor_client)
         m_compositor_client->on_death = nullptr;
+    if (m_starting_compositor_client)
+        m_starting_compositor_client->on_death = nullptr;
     if (m_compositor_presentation_client)
         m_compositor_presentation_client->on_death = nullptr;
 
@@ -2204,10 +2206,11 @@ void Application::system_facts_arrived(SystemFacts const& facts)
     }
 
     // A Compositor started from the cached facts is relaunched with the features the system has now.
-    if (m_compositor_client && m_platform_feature_decisions->features_for(FeatureProcess::Compositor).to_byte_string() != m_compositor_launched_features) {
+    auto compositor_client = m_compositor_client ? m_compositor_client : m_starting_compositor_client;
+    if (compositor_client && m_platform_feature_decisions->features_for(FeatureProcess::Compositor).to_byte_string() != m_compositor_launched_features) {
         dbgln("The Compositor's platform features changed, relaunching it");
         m_compositor_relaunch_is_planned = true;
-        m_compositor_client->shutdown();
+        compositor_client->shutdown();
     }
 
     auto callbacks = move(m_callbacks_awaiting_current_platform_features);
@@ -2298,22 +2301,45 @@ PlatformFeatures::ProcessFeatures Application::platform_features_for(FeatureProc
     return m_platform_feature_decisions->features_for(process);
 }
 
+// NB: A new Compositor takes ~140 ms to start up, mostly to set up its GPU backend. The UI process used to wait for it in
+//     the requests that bring it up, and so did everything that the UI process does, like starting the navigation that
+//     a link opened in the browser asks for. So the Compositor is only brought up once it says that it is up, which it
+//     does by reporting its GPU device. Pages opened meanwhile are attached to it then, as after a crash.
 ErrorOr<void> Application::launch_compositor_process()
 {
     VERIFY(!m_compositor_client);
+    VERIFY(!m_starting_compositor_client);
     auto features = m_platform_feature_decisions->features_for(FeatureProcess::Compositor);
     m_compositor_launched_features = features.to_byte_string();
     auto gpu_painting_enabled = features.is_enabled(PlatformFeatures::Feature::GpuPainting);
     if (exchange(m_compositor_gpu_painting_enabled, gpu_painting_enabled) != gpu_painting_enabled)
         on_compositor_gpu_painting_changed();
-    m_compositor_client = TRY(WebView::launch_compositor_process(m_compositor_launched_features));
-    ++m_compositor_generation;
-    m_compositor_client->on_death = [this]() {
+    auto compositor_client = TRY(WebView::launch_compositor_process(m_compositor_launched_features));
+    m_starting_compositor_client = compositor_client;
+
+    auto weak_client = compositor_client->make_weak_ptr<CompositorClient>();
+    compositor_client->on_death = [this, weak_client]() {
+        if (weak_client && weak_client.ptr() == m_starting_compositor_client.ptr())
+            m_starting_compositor_client = nullptr;
         handle_compositor_process_death();
     };
-    m_compositor_client->on_gpu_device_reported = [this](Optional<Gfx::GpuDeviceIdentity> identity, Optional<Gfx::DrmRenderNode> render_node) {
+    compositor_client->on_gpu_device_reported = [this, weak_client](Optional<Gfx::GpuDeviceIdentity> identity, Optional<Gfx::DrmRenderNode> render_node) {
+        if (weak_client && weak_client.ptr() == m_starting_compositor_client.ptr())
+            finish_compositor_bring_up();
         compositor_reported_gpu_device({ move(identity), render_node });
     };
+    return {};
+}
+
+void Application::finish_compositor_bring_up()
+{
+    ScopeGuard clear_recovery_flag = [this] {
+        if (m_compositor_recovery_state == CompositorRecoveryState::Recovering)
+            m_compositor_recovery_state = CompositorRecoveryState::Idle;
+    };
+
+    m_compositor_client = move(m_starting_compositor_client);
+    ++m_compositor_generation;
 
     update_compositor_high_dynamic_range_surfaces();
 
@@ -2323,10 +2349,18 @@ ErrorOr<void> Application::launch_compositor_process()
     gpu_presentation_adapter_luid = Gfx::default_dxgi_adapter_luid();
 #endif
     auto presentation_or_error = m_compositor_client->try_create_presentation_connection(!platform_reports_scroll_momentum(), platform_scrolls_elastically(), gpu_presentation_adapter_luid);
-    if (presentation_or_error.is_error())
-        return Error::from_string_literal("Compositor process disconnected while creating presentation connection");
+    if (presentation_or_error.is_error()) {
+        // NB: The Compositor is gone, and its death brings up another.
+        return;
+    }
     auto presentation = presentation_or_error.release_value();
-    auto transport = TRY(presentation.take_handle().create_transport());
+    auto transport_or_error = presentation.take_handle().create_transport();
+    if (transport_or_error.is_error()) {
+        warnln("Unable to connect to the Compositor's presentation: {}", transport_or_error.error());
+        m_compositor_client->shutdown();
+        return;
+    }
+    auto transport = transport_or_error.release_value();
     m_compositor_presentation_client = adopt_ref(*new CompositorPresentationClient(move(transport)));
     m_compositor_presentation_id = presentation.presentation_id();
     m_compositor_presentation_client->async_set_scrollbar_track_press_jumps(platform_scrollbar_track_press_jumps());
@@ -2343,7 +2377,7 @@ ErrorOr<void> Application::launch_compositor_process()
             m_compositor_client->shutdown();
     };
 
-    return {};
+    attach_processes_to_compositor();
 }
 
 void Application::compositor_reported_gpu_device(CompositorGpuDevice device)
@@ -2484,10 +2518,8 @@ void Application::relaunch_compositor_process(bool counts_as_crash)
     }
 
     VERIFY(m_compositor_recovery_state == CompositorRecoveryState::Idle);
+    // NB: The recovery lasts until the new Compositor is brought up, see finish_compositor_bring_up().
     m_compositor_recovery_state = CompositorRecoveryState::Recovering;
-    ScopeGuard clear_recovery_flag = [this] {
-        m_compositor_recovery_state = CompositorRecoveryState::Idle;
-    };
     bring_up_compositor_process();
 }
 
@@ -2500,7 +2532,10 @@ void Application::bring_up_compositor_process()
         warnln("Unable to launch Compositor process: {}", result.error());
         VERIFY_NOT_REACHED();
     }
+}
 
+void Application::attach_processes_to_compositor()
+{
     Vector<NonnullRefPtr<WebContentClient>> clients;
     WebContentClient::for_each_client([&](WebContentClient& client) {
         if (client.is_open())
