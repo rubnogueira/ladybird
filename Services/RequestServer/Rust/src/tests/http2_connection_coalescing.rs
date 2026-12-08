@@ -128,7 +128,7 @@ fn serve(stream: &mut TlsStream, is_misdirected: impl Fn(&str, u32) -> bool) {
 
 fn start_server(certificate: &str, key: &str) -> TlsServer {
     TlsServer::start_serving_concurrently(certificate, key, ApplicationProtocol::Http2, |stream| {
-        serve(stream, |_, _| false)
+        serve(stream, |_, _| false);
     })
 }
 
@@ -204,7 +204,7 @@ fn a_misdirected_request_goes_again_over_a_connection_of_its_own() {
         TlsServer::start_serving_concurrently(SHARED_CERTIFICATE, SHARED_KEY, ApplicationProtocol::Http2, |stream| {
             serve(stream, |server_name, stream_id| {
                 server_name == "a.test" && stream_id == 3
-            })
+            });
         });
     run_test_coalescing(true, async |client| {
         let mut client = TlsClient(client, &server);
