@@ -1018,6 +1018,7 @@ public:
     void set_html_parser_end_state(GC::Ptr<HTML::HTMLParserEndState>);
     void schedule_html_parser_end_check();
     bool has_html_parser_end_state() const { return m_html_parser_end_state != nullptr; }
+    GC::Ptr<HTML::HTMLParserEndState> html_parser_end_state() const { return m_html_parser_end_state; }
 
     void add_pending_css_import_rule(Badge<CSS::StyleSheetImport>, NonnullRefPtr<CSS::StyleSheetImport>);
     void remove_pending_css_import_rule(Badge<CSS::StyleSheetImport>, NonnullRefPtr<CSS::StyleSheetImport>);

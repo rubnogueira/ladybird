@@ -934,6 +934,7 @@ void HTMLParserEndState::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_document);
     visitor.visit(m_parser);
     visitor.visit(m_timeout);
+    visitor.visit(m_first_rendering_update_timeout);
     visitor.visit(m_fragment_target_awaiting_style_sheets);
 }
 
@@ -941,6 +942,48 @@ void HTMLParserEndState::cancel()
 {
     m_phase = Phase::Cancelled;
     m_timeout->stop();
+    if (m_first_rendering_update_timeout)
+        m_first_rendering_update_timeout->stop();
+}
+
+static constexpr int FIRST_RENDERING_UPDATE_TIMEOUT_MS = 250;
+
+// AD-HOC: Spinning the event loop lets a rendering update happen before the deferred scripts run, but the stylesheets
+//         that block scripts are often what the parser waits for last, and once they have loaded, the scripts would
+//         run before the next rendering opportunity. Other browsers render the page first, which matters most when its
+//         resources come from the cache. So before the first deferred script, a top-level document that is ready to be
+//         rendered but has not been painted yet waits for its first paint, which itself waits for the fonts in the
+//         cache, or a short while if none comes.
+bool HTMLParserEndState::waits_for_the_first_rendering_update()
+{
+    if (m_first_rendering_update == FirstRenderingUpdate::WaitingFor)
+        return true;
+    if (m_first_rendering_update == FirstRenderingUpdate::Done)
+        return false;
+    m_first_rendering_update = FirstRenderingUpdate::Done;
+
+    auto navigable = m_document->navigable();
+    if (!navigable || !navigable->is_top_level_traversable() || m_document->hidden() || m_document->is_render_blocked())
+        return false;
+    if (!m_document->paint_timing_state().set_of_previously_reported_paints.is_empty())
+        return false;
+
+    m_first_rendering_update = FirstRenderingUpdate::WaitingFor;
+    m_document->page().client().request_frame_for(*m_document);
+    m_first_rendering_update_timeout = Platform::Timer::create_single_shot(GC::Heap::the(), AK::Duration::from_milliseconds(FIRST_RENDERING_UPDATE_TIMEOUT_MS), GC::create_function(GC::Heap::the(), GC::captures(*this), [](HTMLParserEndState& self) {
+        self.did_update_the_rendering();
+    }));
+    m_first_rendering_update_timeout->start();
+    return true;
+}
+
+void HTMLParserEndState::did_update_the_rendering()
+{
+    if (m_first_rendering_update != FirstRenderingUpdate::WaitingFor)
+        return;
+    m_first_rendering_update = FirstRenderingUpdate::Done;
+    m_first_rendering_update_timeout->stop();
+    schedule_progress_check();
 }
 
 void HTMLParserEndState::schedule_progress_check()
@@ -997,6 +1040,9 @@ void HTMLParserEndState::check_progress()
             // 1. Spin the event loop until the first script in the list of scripts that will execute when the document has finished parsing
             //    has its "ready to be parser-executed" flag set and the parser's Document has no style sheet that is blocking scripts.
             if (!first_script.is_ready_to_be_parser_executed() || m_document->has_a_style_sheet_that_is_blocking_scripts())
+                return;
+
+            if (waits_for_the_first_rendering_update())
                 return;
 
             // 2. Execute the first script in the list of scripts that will execute when the document has finished parsing.

@@ -34,6 +34,7 @@
 #include <LibWeb/HTML/ListOfAvailableImages.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
+#include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/SimilarOriginWindowAgent.h>
@@ -1492,6 +1493,9 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
         if (!document->navigable() || document->navigable()->active_document().ptr() != document.ptr())
             continue;
         PaintTiming::mark_paint_timing(*document);
+        // NB: The first paint waits for the fonts in the cache, and the deferred scripts wait for the first paint.
+        if (auto end_state = document->html_parser_end_state(); end_state && !document->font_computer().should_defer_initial_paint())
+            end_state->did_update_the_rendering();
     }
 
     // https://w3c.github.io/event-timing/#sec-modifications-HTML

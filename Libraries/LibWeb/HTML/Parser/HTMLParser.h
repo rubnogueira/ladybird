@@ -235,6 +235,9 @@ public:
     void cancel();
     void schedule_progress_check();
 
+    // AD-HOC: Called once a rendering update has painted the document for the first time.
+    void did_update_the_rendering();
+
 private:
     enum class Phase {
         WaitingForDeferredScripts,
@@ -250,11 +253,19 @@ private:
     virtual void visit_edges(Cell::Visitor&) override;
 
     void check_progress();
+    bool waits_for_the_first_rendering_update();
     void advance_to_dom_content_loaded_phase();
     void complete();
 
     Phase m_phase { Phase::WaitingForDeferredScripts };
     bool m_check_pending { false };
+    enum class FirstRenderingUpdate {
+        NotWaitedFor,
+        WaitingFor,
+        Done,
+    };
+    FirstRenderingUpdate m_first_rendering_update { FirstRenderingUpdate::NotWaitedFor };
+    GC::Ptr<Platform::Timer> m_first_rendering_update_timeout;
     GC::Ptr<DOM::Element> m_fragment_target_awaiting_style_sheets;
 
     GC::Ref<DOM::Document> m_document;
