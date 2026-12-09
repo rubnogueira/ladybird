@@ -677,6 +677,7 @@ impl TileReplayItem {
 
 /// A tile of a painted layer, with the hash of what it holds, the replay items of the layer replayed into it, and how
 /// far past its cell content is read to raster it.
+#[derive(Debug, PartialEq, Eq)]
 pub struct KeyedTile {
     pub layer_index: LayerIndex,
     pub coord: TileCoord,
@@ -878,6 +879,48 @@ pub struct TileKeyingCounts {
 }
 
 impl LayerTileKeys {
+    /// Checks the result of keying through a fresh binding of the same layer for the frame being drawn.
+    pub fn assert_matches_fresh_keys(&self, fresh: &Self, shown_rect: IntRect) {
+        assert!(
+            self.layer == fresh.layer
+                && self.values_of_frame_tiles_were_keyed_with == fresh.values_of_frame_tiles_were_keyed_with,
+            "Compositor tile key verification failed: different key inputs for layer {:?}",
+            self.layer,
+        );
+        let mut fresh_tiles = fresh.tiles_within(shown_rect);
+        for tile in self.tiles_within(shown_rect) {
+            assert_eq!(
+                Some(tile),
+                fresh_tiles.next(),
+                "Compositor tile key verification failed for layer {:?}, cell {:?}",
+                self.layer,
+                tile.coord,
+            );
+        }
+        assert!(
+            fresh_tiles.next().is_none(),
+            "Compositor tile key verification failed: missing shown tiles for layer {:?}",
+            self.layer,
+        );
+    }
+
+    /// Binding joins the reach of all held runs of each depth-sorted context and replays those runs whole.
+    pub fn binding_reads_same_depth_sorting(
+        &self,
+        storage: &DisplayListStorage,
+        before: &DepthSorting,
+        now: &DepthSorting,
+    ) -> bool {
+        self.bound_layer.held_chunks.iter().all(|held| {
+            let runs = storage.chunk(held.chunk_index).runs();
+            held.held_run_indices.iter().all(|index| {
+                let spatial = runs[index.0 as usize].context.spatial;
+                before.root_of_context_sorting_planes_by_depth(spatial)
+                    == now.root_of_context_sorting_planes_by_depth(spatial)
+            })
+        })
+    }
+
     pub fn tile(&self, coord: TileCoord) -> Option<&KeyedTile> {
         self.cells.get(&coord)?.as_ref()
     }
@@ -976,8 +1019,8 @@ fn coords_to_key(
     if cells_looked_at.holds_every_cell_of(shown_cells) {
         return Vec::new();
     }
-    // The layer of the base layer is in a space that an offset maps to the frame, so it shows about the cells of the
-    // viewport. The budget holds a received stack that says otherwise.
+    // The base layer's space maps to the frame by an offset, so it shows about as many cells as the viewport.
+    // The frame's tile budget bounds stacks that show more.
     let mut ranges_of_content: Vec<CellRange> =
         if holds_base_layer || bound_layer.items_replayed_in_every_tile.is_some() {
             vec![shown_cells]
@@ -1582,7 +1625,7 @@ impl<'a> TileKeyingOfRasterSpace<'a> {
                     // A scroll bar that the frame does not show is drawn where the scroll offset its tiles are
                     // rastered at puts it.
                     LiveContent::ScrollBar { scroll_node, .. } => hasher.write_float_point(device_offset_for_index(
-                        &self.geometry.raster_scroll_offsets,
+                        self.geometry.raster_scroll_offsets(),
                         scroll_node,
                     )),
                     _ => {}

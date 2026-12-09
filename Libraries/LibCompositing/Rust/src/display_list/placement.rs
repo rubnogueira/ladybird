@@ -27,13 +27,13 @@ use crate::visual_context::{
     StickyData, VisualContextTree, WorldTransformsWorkedOutAsRead,
 };
 use libgfx_rust::{CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect, IntPoint, IntRect, enclosing_int_rect};
-use libipc_rust::wire::{Decode, Encode};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// The index of a raster space among the spaces of a placement, each after the space it is in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RasterSpaceIndex(pub usize);
 
 impl RasterSpaceIndex {
@@ -48,9 +48,6 @@ pub(super) const MAXIMUM_RASTER_SPACE_COUNT: usize =
     1 + MAXIMUM_SCROLLER_SPACE_COUNT + MAXIMUM_STICKY_BOX_SPACE_COUNT + MAXIMUM_ANIMATED_TRANSFORM_SPACE_COUNT;
 /// The most rounded clips the rasters of a node are composited within, each of which a frame applies on its own.
 pub(super) const MAXIMUM_ROUNDED_COMPOSITE_CLIP_COUNT_OF_NODE: usize = 8;
-/// The most clips the rasters of a node are composited within: one without rounded corners per space, and the rounded.
-pub(super) const MAXIMUM_COMPOSITE_CLIP_COUNT_OF_NODE: usize =
-    MAXIMUM_RASTER_SPACE_COUNT + MAXIMUM_ROUNDED_COMPOSITE_CLIP_COUNT_OF_NODE;
 /// How far past its bounds antialiasing can show content.
 pub(crate) const ANTIALIASING_MARGIN_IN_DEVICE_PIXELS: i32 = 3;
 const LARGEST_DEVICE_PIXEL_RATIO_EXTENTS_COVER_PAGES_AT: f32 = 8.0;
@@ -143,7 +140,7 @@ impl RasterSpace {
 
 /// A rect, with rounded corners or not, that rasters of content are clipped to as they are composited, in the raster
 /// coordinates of a space whose anchor the content does not move with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompositeClip {
     pub raster_space_index: RasterSpaceIndex,
     pub rect: IntRect,
@@ -333,11 +330,8 @@ pub(crate) fn spatial_nodes_whose_scroll_offset_placement_leaves_out_of_nodes_mo
     spatial_node_moves_on_its_own: Vec<bool>,
 ) -> Vec<bool> {
     let mut leaves_out_by_node = spatial_node_moves_on_its_own;
-    let nodes_the_compositor_scrolls = tree
-        .compositor_scroll_table()
-        .nodes
-        .iter()
-        .map(|record| record.scroll_node_index);
+    let nodes_the_compositor_scrolls =
+        records_of_nodes_the_compositor_scrolls(tree).map(|record| record.scroll_node_index);
     // The compositor also moves a sticky box at an anchor as it scrolls the scroller of the box.
     for node in nodes_the_compositor_scrolls.chain(anchors.iter().copied()) {
         if let Some(leaves_out) = leaves_out_by_node.get_mut(node.0 as usize) {
@@ -347,13 +341,21 @@ pub(crate) fn spatial_nodes_whose_scroll_offset_placement_leaves_out_of_nodes_mo
     leaves_out_by_node
 }
 
+// The scroll nodes whose scroll offset the compositor can change while it draws this tree.
+fn records_of_nodes_the_compositor_scrolls(
+    tree: &VisualContextTree,
+) -> impl Iterator<Item = &CompositorScrollNodeRecord> {
+    tree.compositor_scroll_table()
+        .nodes
+        .iter()
+        .filter(|record| record.counts_as_scroller())
+}
+
 fn compositor_scrolled_nodes_without_own_space<'a>(
     tree: &'a VisualContextTree,
     scrollers_with_spaces: &'a [SpatialNodeIndex],
 ) -> impl Iterator<Item = SpatialNodeIndex> + 'a {
-    tree.compositor_scroll_table()
-        .nodes
-        .iter()
+    records_of_nodes_the_compositor_scrolls(tree)
         .map(|record| record.scroll_node_index)
         .filter(move |node| *node != VISUAL_VIEWPORT_NODE_INDEX && !scrollers_with_spaces.contains(node))
 }
@@ -549,9 +551,7 @@ fn scrollers_that_can_have_spaces(
     anchors: &[SpatialNodeIndex],
 ) -> Vec<ScrollerThatCanHaveSpace> {
     let mut depths_below_viewport = DepthsBelowViewportOnWholeDevicePixels::new(spatial_node_moves_on_its_own);
-    tree.compositor_scroll_table()
-        .nodes
-        .iter()
+    records_of_nodes_the_compositor_scrolls(tree)
         .filter_map(|record| {
             let node = record.scroll_node_index;
             if node == VISUAL_VIEWPORT_NODE_INDEX
@@ -607,6 +607,7 @@ pub fn raster_space_anchors(tree: &VisualContextTree) -> Vec<SpatialNodeIndex> {
         anchors.extend(scrollers_inside_sticky_boxes);
     }
     anchors.extend(animated_transform_anchors(tree));
+    debug_assert!(anchors.len() < MAXIMUM_RASTER_SPACE_COUNT);
     anchors
 }
 
@@ -729,7 +730,7 @@ fn space_at_anchor(
 pub struct RasterSpaces {
     spaces: Vec<RasterSpace>,
     deepest_space_of_spatial_node: Vec<RasterSpaceIndex>,
-    clips_left_to_composite_by_space: Vec<std::cell::OnceCell<Rc<[bool]>>>,
+    clips_left_to_composite_by_space: Vec<std::cell::OnceCell<Arc<[bool]>>>,
 }
 
 impl RasterSpaces {
@@ -824,7 +825,7 @@ impl RasterSpaces {
 
     /// Per clip node, whether rasters of `space` leave it to be applied as they are composited, since the clip does
     /// not move with the space. Worked out once per space, as every tree the spaces serve has the same nodes.
-    pub fn clips_left_to_composite(&self, space: RasterSpaceIndex, tree: &VisualContextTree) -> Rc<[bool]> {
+    pub fn clips_left_to_composite(&self, space: RasterSpaceIndex, tree: &VisualContextTree) -> Arc<[bool]> {
         self.clips_left_to_composite_by_space[space.0]
             .get_or_init(|| {
                 tree.clip_nodes
@@ -912,7 +913,7 @@ pub struct WhatEverySpaceOfTreeShares {
 }
 
 impl WhatEverySpaceOfTreeShares {
-    pub fn of(tree: &VisualContextTree) -> Rc<Self> {
+    pub fn of(tree: &VisualContextTree) -> Arc<Self> {
         Self::of_tree_leaving_out(tree, &[], &[])
     }
 
@@ -921,7 +922,7 @@ impl WhatEverySpaceOfTreeShares {
         tree: &VisualContextTree,
         clips_left_out: &[bool],
         effects_left_out: &[bool],
-    ) -> Rc<Self> {
+    ) -> Arc<Self> {
         let is_marked = |marks: &[bool], index: u32| marks.get(index as usize).copied().unwrap_or(false);
         let mut culling = TreeCullingScratch::default();
         tree.fill_culling_scratch_leaving_out(
@@ -929,7 +930,7 @@ impl WhatEverySpaceOfTreeShares {
             |clip| is_marked(clips_left_out, clip.0),
             |effect| is_marked(effects_left_out, effect.0),
         );
-        Rc::new(Self { culling })
+        Arc::new(Self { culling })
     }
 }
 
@@ -937,15 +938,36 @@ impl WhatEverySpaceOfTreeShares {
 /// the transforms of the tree's spatial nodes with the anchors of the space's chain at their origin, what the tree
 /// culls, and the bounds of its clip chains.
 pub struct RasterSpaceGeometry<'a> {
-    pub raster_scroll_offsets: Rc<[FloatPoint]>,
-    /// Works out the transforms of the nodes it is asked for, of which a space reads those of its own content and the
-    /// chains above them.
+    /// Works out the transforms of the nodes it is asked for, with a cache local to this reader.
     pub world: Rc<WorldTransformsWorkedOutAsRead<'a>>,
-    what_every_space_of_tree_shares: Rc<WhatEverySpaceOfTreeShares>,
-    /// Empty for the viewport's space, which applies every clip.
-    pub clips_left_to_composite: Rc<[bool]>,
+    snapshot: Arc<RasterSpaceGeometrySnapshot>,
+}
+
+/// The placement inputs shared by a frame and a job keying its tiles. Each reader has its own transform cache.
+pub struct RasterSpaceGeometrySnapshot {
+    raster_scroll_offsets: Arc<[FloatPoint]>,
+    what_every_space_of_tree_shares: Arc<WhatEverySpaceOfTreeShares>,
+    clips_left_to_composite: Arc<[bool]>,
     rastered_affine_clip_chain_bounds_by_clip: Vec<Option<FloatRect>>,
-    pub(crate) rastered_affine_own_clip_bounds_by_clip: Vec<Option<FloatRect>>,
+    rastered_affine_own_clip_bounds_by_clip: Vec<Option<FloatRect>>,
+    root_parent_matrix: Option<FloatMatrix4x4>,
+    raster_root: Option<RasterRoot>,
+}
+
+impl RasterSpaceGeometrySnapshot {
+    /// Reads the frame's tree, as the geometry this was taken from does.
+    pub fn geometry_for_tree<'a>(self: &Arc<Self>, tree: &'a VisualContextTree) -> RasterSpaceGeometry<'a> {
+        RasterSpaceGeometry {
+            world: Rc::new(WorldTransformsWorkedOutAsRead::new(
+                tree,
+                self.raster_scroll_offsets.clone(),
+                self.root_parent_matrix,
+                self.raster_root,
+                EntriesWorkedOutAsRead::default(),
+            )),
+            snapshot: self.clone(),
+        }
+    }
 }
 
 impl<'a> RasterSpaceGeometry<'a> {
@@ -957,10 +979,10 @@ impl<'a> RasterSpaceGeometry<'a> {
         space: RasterSpaceIndex,
         scroll_offsets: &[FloatPoint],
         viewport_to_raster_transform: FloatMatrix4x4,
-        what_every_space_of_tree_shares: &Rc<WhatEverySpaceOfTreeShares>,
+        what_every_space_of_tree_shares: &Arc<WhatEverySpaceOfTreeShares>,
     ) -> Self {
         debug_assert!(viewport_to_raster_transform == FloatMatrix4x4::identity() || spaces.len() == 1);
-        let raster_scroll_offsets: Rc<[FloatPoint]> =
+        let raster_scroll_offsets: Arc<[FloatPoint]> =
             raster_scroll_offsets(spaces.spaces(), space, scroll_offsets).into();
         let world = WorldTransformsWorkedOutAsRead::new(
             tree,
@@ -984,12 +1006,12 @@ impl<'a> RasterSpaceGeometry<'a> {
         tree: &VisualContextTree,
         spaces: &RasterSpaces,
         space: RasterSpaceIndex,
-        raster_scroll_offsets: Rc<[FloatPoint]>,
+        raster_scroll_offsets: Arc<[FloatPoint]>,
         world: Rc<WorldTransformsWorkedOutAsRead<'a>>,
-        what_every_space_of_tree_shares: &Rc<WhatEverySpaceOfTreeShares>,
+        what_every_space_of_tree_shares: &Arc<WhatEverySpaceOfTreeShares>,
     ) -> Self {
         let clips_left_to_composite = if space == RasterSpaceIndex::VIEWPORT {
-            Rc::default()
+            Arc::default()
         } else {
             spaces.clips_left_to_composite(space, tree)
         };
@@ -1006,10 +1028,10 @@ impl<'a> RasterSpaceGeometry<'a> {
     /// composited.
     pub(crate) fn with_world_leaving_clips_to_composite(
         tree: &VisualContextTree,
-        raster_scroll_offsets: Rc<[FloatPoint]>,
+        raster_scroll_offsets: Arc<[FloatPoint]>,
         world: Rc<WorldTransformsWorkedOutAsRead<'a>>,
-        what_every_space_of_tree_shares: &Rc<WhatEverySpaceOfTreeShares>,
-        clips_left_to_composite: Rc<[bool]>,
+        what_every_space_of_tree_shares: &Arc<WhatEverySpaceOfTreeShares>,
+        clips_left_to_composite: Arc<[bool]>,
     ) -> Self {
         let mut rastered_affine_clip_chain_bounds_by_clip: Vec<Option<FloatRect>> = vec![None; tree.clip_nodes.len()];
         let mut rastered_affine_own_clip_bounds_by_clip: Vec<Option<FloatRect>> = vec![None; tree.clip_nodes.len()];
@@ -1031,18 +1053,40 @@ impl<'a> RasterSpaceGeometry<'a> {
                 chain_bounds_of_clip(node.parent, &rastered_affine_clip_chain_bounds_by_clip),
             );
         });
+        let (root_parent_matrix, raster_root) = world.raster_inputs();
         Self {
-            raster_scroll_offsets,
             world,
-            what_every_space_of_tree_shares: what_every_space_of_tree_shares.clone(),
-            clips_left_to_composite,
-            rastered_affine_clip_chain_bounds_by_clip,
-            rastered_affine_own_clip_bounds_by_clip,
+            snapshot: Arc::new(RasterSpaceGeometrySnapshot {
+                raster_scroll_offsets,
+                what_every_space_of_tree_shares: what_every_space_of_tree_shares.clone(),
+                clips_left_to_composite,
+                rastered_affine_clip_chain_bounds_by_clip,
+                rastered_affine_own_clip_bounds_by_clip,
+                root_parent_matrix,
+                raster_root,
+            }),
         }
     }
 
+    pub fn snapshot(&self) -> &Arc<RasterSpaceGeometrySnapshot> {
+        &self.snapshot
+    }
+
+    pub fn raster_scroll_offsets(&self) -> &[FloatPoint] {
+        &self.snapshot.raster_scroll_offsets
+    }
+
+    pub fn clips_left_to_composite(&self) -> &[bool] {
+        &self.snapshot.clips_left_to_composite
+    }
+
+    pub(crate) fn rastered_affine_own_clip_bounds(&self, index: usize) -> Option<FloatRect> {
+        self.snapshot.rastered_affine_own_clip_bounds_by_clip[index]
+    }
+
     pub fn clip_is_left_to_composite(&self, clip: ClipNodeIndex) -> bool {
-        self.clips_left_to_composite
+        self.snapshot
+            .clips_left_to_composite
             .get(clip.0 as usize)
             .copied()
             .unwrap_or(false)
@@ -1051,6 +1095,7 @@ impl<'a> RasterSpaceGeometry<'a> {
     fn shows_nothing_of(&self, drawn_within: FloatRect, context: ContextRef) -> bool {
         drawn_within.is_empty()
             || self
+                .snapshot
                 .what_every_space_of_tree_shares
                 .culling
                 .context_culls_everything(context)
@@ -1085,7 +1130,7 @@ impl<'a> RasterSpaceGeometry<'a> {
             bounds,
             chain_bounds_of_clip(
                 list.clip_bounding_filter_spread(context),
-                &self.rastered_affine_clip_chain_bounds_by_clip,
+                &self.snapshot.rastered_affine_clip_chain_bounds_by_clip,
             ),
         ))
     }
@@ -1154,7 +1199,8 @@ impl<'a> RasterSpaceGeometry<'a> {
                 let bounds = if clip_composited_effect_is_entered_within.is_none() {
                     None
                 } else {
-                    self.rastered_affine_clip_chain_bounds_by_clip[clip_composited_effect_is_entered_within.0 as usize]
+                    self.snapshot.rastered_affine_clip_chain_bounds_by_clip
+                        [clip_composited_effect_is_entered_within.0 as usize]
                 }?;
                 let twice_read_reach = 2.0 * read_reach as f32;
                 Some(bounds.inflated(twice_read_reach, twice_read_reach))
@@ -1189,7 +1235,7 @@ impl<'a> RasterSpaceGeometry<'a> {
             clip = tree.clip_nodes[clip.0 as usize].parent;
         };
         while let Some(clip) = clips_without_bounds.pop() {
-            bounds = intersect_bounds(self.rastered_affine_own_clip_bounds_by_clip[clip.0 as usize], bounds);
+            bounds = intersect_bounds(self.rastered_affine_own_clip_bounds(clip.0 as usize), bounds);
             bounds_by_first_and_end_clip.insert((clip, end_clip), bounds);
         }
         bounds

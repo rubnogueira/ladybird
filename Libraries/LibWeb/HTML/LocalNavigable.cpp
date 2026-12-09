@@ -5089,8 +5089,14 @@ void LocalNavigable::stop_loading()
     m_queued_javascript_url_navigations.clear();
 
     // 2. If document's unload counter is 0, and navigable's ongoing navigation is a navigation ID, then set the ongoing navigation for navigable to null.
-    if (document->unload_counter() == 0 && ongoing_navigation().has<Utf16String>())
-        stop_ongoing_navigation();
+    // AD-HOC: Inform the navigation API about aborting navigation in navigable first, even when its ongoing navigation
+    //         is not a navigation ID, so a same-document navigate event is aborted too.
+    //         See https://github.com/whatwg/html/pull/13321
+    if (document->unload_counter() == 0) {
+        inform_the_navigation_api_about_aborting_navigation();
+        if (ongoing_navigation().has<Utf16String>())
+            stop_ongoing_navigation();
+    }
 
     // 3. Abort a document and its descendants given document.
     document->abort_a_document_and_its_descendants();
@@ -5666,6 +5672,11 @@ void LocalNavigable::abort_in_flight_smooth_scrolls(Web::AsyncScrollNodeStableID
 Compositing::ScrollRequest& LocalNavigable::unsent_scroll_request_for(Web::AsyncScrollNodeStableID stable_node_id)
 {
     auto& state = m_scroll_request_states.ensure(stable_node_id);
+    // A request that changes after the page let a wheel step through takes a new id, so the step comes before it.
+    if (state.unsent_request.has_value() && state.last_request_id <= m_last_scroll_request_id_before_wheel_step) {
+        state.last_request_id = ++m_last_scroll_request_id;
+        state.unsent_request->request_id = state.last_request_id;
+    }
     if (!state.unsent_request.has_value()) {
         state.last_request_id = ++m_last_scroll_request_id;
         state.unsent_request = Compositing::ScrollRequest { .stable_node_id = stable_node_id, .request_id = state.last_request_id, .jump_offset = {}, .visual_viewport_scale = {}, .relative_scroll = {}, .relative_scroll_moves_visual_viewport_first = false, .instant_scroll_is_for_user_input = false, .smooth_scroll = {}, .takes_over_from_momentum = false };
@@ -5676,6 +5687,16 @@ Compositing::ScrollRequest& LocalNavigable::unsent_scroll_request_for(Web::Async
     if (m_user_scroll_gesture_hold_of_current_input && m_user_scroll_gesture_hold_of_current_input->takes_over_momentum())
         state.unsent_request->takes_over_from_momentum = true;
     return state.unsent_request.value();
+}
+
+Vector<u64> LocalNavigable::note_wheel_step_let_through(ReadonlySpan<Web::AsyncScrollNodeStableID> scroll_chain)
+{
+    m_last_scroll_request_id_before_wheel_step = m_last_scroll_request_id;
+    Vector<u64> last_scroll_request_ids;
+    last_scroll_request_ids.ensure_capacity(scroll_chain.size());
+    for (auto stable_node_id : scroll_chain)
+        last_scroll_request_ids.unchecked_append(last_scroll_request_id_for(stable_node_id));
+    return last_scroll_request_ids;
 }
 
 u64 LocalNavigable::last_scroll_request_id_for(Web::AsyncScrollNodeStableID stable_node_id) const
@@ -5724,6 +5745,12 @@ void LocalNavigable::request_scroll_jump(Web::AsyncScrollNodeStableID stable_nod
 
 void LocalNavigable::request_smooth_scroll(Web::AsyncScrollNodeStableID stable_node_id, Compositing::RequestedSmoothScroll smooth_scroll)
 {
+    // The compositor moves the box before the box holds another scroll offset here, which is how the render state
+    // tells that a box has been scrolled otherwise.
+    if (auto* arena = active_document()->layout_node_arena_if_created()) {
+        u8 generated_for = stable_node_id.kind == Web::AsyncScrollNodeKind::PseudoElement ? stable_node_id.pseudo_element_type + 1 : 0;
+        Layout::RustFFI::render_state_note_box_has_been_scrolled(arena->host(), stable_node_id.node_id.value(), generated_for);
+    }
     if (smooth_scroll.destination_is_relative) {
         if (auto const* scrolling_box = committed_scrolling_box_for_async_scroll_node(*active_document(), stable_node_id)) {
             smooth_scroll.relative_lower_bound = device_scroll_offset(Painting::minimum_scroll_offset(*scrolling_box));

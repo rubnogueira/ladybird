@@ -718,6 +718,7 @@ static constexpr int TOOLBAR_LOCATION_FOCUS_RING_ROOM = 4;
 // In the open sidebar, the navigation buttons have a row of their own, above the address field, and the toolbar's other
 // buttons sit in a footer at its bottom.
 static constexpr QSize SIDEBAR_NAVIGATION_BUTTON_SIZE { 26, 28 };
+// Back, forward and reload, and the home button when it is shown.
 static constexpr int NAVIGATION_BUTTON_COUNT = 3;
 static constexpr int SIDEBAR_FIELD_TOP_MARGIN = 4;
 static constexpr int SIDEBAR_FIELD_BOTTOM_MARGIN = 8;
@@ -1251,7 +1252,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
         });
     }
 
-    // NB: The application's reload actions own the shortcuts, so the window and its View menu share one action for each.
+    // NB: The application's home and reload actions own the shortcuts, so the window and its View menu share one action for each.
     //     The window also stays shown while a page is full screen, which the toolbar doesn't.
     m_reload_action = new QAction(application.reload_action()->text(), this);
     QObject::connect(m_reload_action, &QAction::triggered, application.reload_action(), &QAction::trigger);
@@ -1310,6 +1311,13 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
             browser_window().duplicate_tab(*m_tab, activate_tab);
     };
     navigation_button_layout->addWidget(m_reload_button);
+
+    m_home_action = new QAction(application.navigate_home_action()->text(), this);
+    m_home_action->setToolTip("Go to the new tab page");
+    QObject::connect(m_home_action, &QAction::triggered, application.navigate_home_action(), &QAction::trigger);
+    m_home_button = create_toolbar_button(*navigation_button_cluster, *m_home_action);
+    navigation_button_layout->addWidget(m_home_button);
+    update_home_button();
 
     m_location_edit_container = new QWidget(m_toolbar);
     m_location_edit_container->setProperty(WINDOW_DRAG_REGION_PROPERTY, true);
@@ -1388,7 +1396,8 @@ WindowToolbar::~WindowToolbar()
 
 int WindowToolbar::navigation_buttons_width_in_sidebar()
 {
-    return NAVIGATION_BUTTON_COUNT * SIDEBAR_NAVIGATION_BUTTON_SIZE.width();
+    auto button_count = NAVIGATION_BUTTON_COUNT + (Application::settings().appearance().show_home_button ? 1 : 0);
+    return button_count * SIDEBAR_NAVIGATION_BUTTON_SIZE.width();
 }
 
 int WindowToolbar::sidebar_footer_height()
@@ -1989,6 +1998,11 @@ bool WindowToolbar::event(QEvent* event)
     return QWidget::event(event);
 }
 
+void WindowToolbar::update_home_button()
+{
+    m_home_button->setVisible(Application::settings().appearance().show_home_button);
+}
+
 void WindowToolbar::tab_settings_changed()
 {
     recreate_icons();
@@ -2047,6 +2061,7 @@ void WindowToolbar::recreate_icons()
     m_navigate_forward_action.action().setIcon(create_chrome_icon(ChromeIcon::Forward, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE));
     m_reload_action->setIcon(create_chrome_icon(ChromeIcon::Reload, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE));
     m_stop_action->setIcon(create_chrome_icon(ChromeIcon::Stop, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE));
+    m_home_action->setIcon(create_chrome_icon(ChromeIcon::Home, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE));
     m_downloads_button->setIcon(create_chrome_icon(ChromeIcon::Download, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE));
     if (m_feedback_button)
         m_feedback_button->setIcon(create_chrome_icon(ChromeIcon::Feedback, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE));
