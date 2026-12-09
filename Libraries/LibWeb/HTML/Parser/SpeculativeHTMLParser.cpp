@@ -152,50 +152,80 @@ void issue_speculative_fetch(DOM::Document& document, URL::URL url, Optional<Fet
     request->set_client(document.relevant_settings_object().address());
 
     // AD-HOC: The spec expects caching rules, which are not yet fully specified, to stop the normal parser from fetching
-    //         the same resource again. A response the HTTP cache can't store would be fetched twice, so once the
-    //         speculative fetch succeeds, offer its response to the normal parser's fetch the way a preload is, through
-    //         the document's map of preloaded resources. That fetch still runs main fetch's checks before using it.
+    //         the same resource again. A response the HTTP cache can't store, or has to revalidate, would be fetched
+    //         twice, so offer the speculative fetch's response to the normal parser's fetch the way a preload is,
+    //         through the document's map of preloaded resources. That fetch still runs main fetch's checks before using
+    //         it. The entry goes into the map once the fetch has started, so a normal parser's fetch that comes while it
+    //         is in flight waits for its response rather than fetching the resource a second time.
+    auto key = create_a_preload_key(*request);
+    GC::Ptr<PreloadEntry> entry;
+    if (!document.map_of_preloaded_resources().contains(key)) {
+        entry = PreloadEntry::create();
+        entry->is_speculative = true;
+    }
+
     Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::ConsumeForCallback };
-    fetch_algorithms_input.process_response_consume_body = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { document }, GC::Weak { document.active_parser() }, request), [](GC::Ref<DOM::Document>& document, GC::Weak<HTMLParser>& parser, NonnullRefPtr<Fetch::Infrastructure::Request>& request, GC::Ref<Fetch::Infrastructure::ResponseView> response_view, Fetch::Infrastructure::FetchAlgorithms::BodyBytes body_bytes) {
+    fetch_algorithms_input.process_response_consume_body = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { document }, GC::Weak { document.active_parser() }, entry, key), [](GC::Ref<DOM::Document>& document, GC::Weak<HTMLParser>& parser, GC::Ptr<PreloadEntry>& entry, PreloadKey& key, GC::Ref<Fetch::Infrastructure::ResponseView> response_view, Fetch::Infrastructure::FetchAlgorithms::BodyBytes body_bytes) {
+        if (!entry)
+            return;
+
+        // A response the normal parser must not use leaves the entry with none, so a fetch waiting for it fetches on
+        // its own, and one still to come finds nothing.
+        auto give_up = [&] {
+            entry->cancel();
+            if (auto it = document->map_of_preloaded_resources().find(key); it != document->map_of_preloaded_resources().end() && it->value == entry)
+                document->map_of_preloaded_resources().remove(it);
+        };
+
         auto response = response_view->record();
         auto* byte_sequence = body_bytes.get_pointer<Core::ImmutableBytes>();
         if (response->is_network_error() || !byte_sequence)
-            return;
+            return give_up();
 
         // NB: Only the parser that fetched it may still use the response.
         if (!parser || document->active_parser() != parser.ptr())
-            return;
-
-        auto key = create_a_preload_key(*request);
-        if (document->map_of_preloaded_resources().contains(key))
-            return;
+            return give_up();
 
         // NB: The server may have changed a failed or no-store response since, so fetch it again.
         auto internal_response = response->unsafe_response();
         if (!Fetch::Infrastructure::is_ok_status(internal_response->status()))
-            return;
+            return give_up();
         if (auto cache_control = internal_response->header_list()->get("Cache-Control"sv); cache_control.has_value() && HTTP::contains_cache_control_directive(*cache_control, "no-store"sv))
-            return;
+            return give_up();
 
         // NB: The preload key doesn't hold the request headers a response varies on, and the normal parser's request
-        //     may send others (e.g. a script may have set a cookie since). Accept-Encoding doesn't change in between.
+        //     may send others (e.g. a script may have set a cookie since). Accept-Encoding doesn't change in between,
+        //     and neither does Origin: a request with the same preload key from the same document sends the same one.
         auto vary_field_names = HTTP::vary_field_names(*internal_response->header_list());
-        if (!vary_field_names.has_value() || any_of(*vary_field_names, [](auto const& name) { return name != "accept-encoding"sv; }))
-            return;
+        if (!vary_field_names.has_value() || any_of(*vary_field_names, [](auto const& name) { return name != "accept-encoding"sv && name != "origin"sv; }))
+            return give_up();
 
         // NB: Keep the filtered response, which main fetch uses as is. Unfiltered, it would be treated as same-origin.
         auto preloaded_response = response->clone();
         preloaded_response->unsafe_response()->set_body(Fetch::Infrastructure::ResponseBody::from_bytes(*byte_sequence));
 
-        auto entry = PreloadEntry::create();
-        entry->response = move(preloaded_response);
-        entry->is_speculative = true;
-        document->map_of_preloaded_resources().set(key, entry);
+        // NB: As a preload does, give the response to the fetch waiting for it, or keep it for the one still to come.
+        if (auto on_response_available = entry->on_response_available) {
+            entry->on_response_available = nullptr;
+            on_response_available->function()(move(preloaded_response));
+        } else if (!entry->cancelled) {
+            entry->response = move(preloaded_response);
+        }
     });
 
     // The fetch stays alive via ResourceLoader's GC::Root callbacks for the duration of the
     // network request, so we don't need to retain the FetchController.
-    (void)Fetch::Fetching::fetch(document.relevant_settings_object(), request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    auto controller = Fetch::Fetching::fetch(document.relevant_settings_object(), request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    if (!entry)
+        return;
+    entry->controller = controller;
+    // NB: Not before fetching, as the fetch looks for a preload to consume itself.
+    document.map_of_preloaded_resources().set(key, *entry);
+
+    // NB: A stopped fetch cancels its entry, so no fetch waits for a response that may never come.
+    controller->set_stop_steps(GC::create_function(GC::Heap::the(), GC::captures(entry), [](auto& entry) {
+        entry->cancel();
+    }));
 }
 
 Utf16String utf16_string_from_preload_scanner(RustFfiHtmlUtf16View view)

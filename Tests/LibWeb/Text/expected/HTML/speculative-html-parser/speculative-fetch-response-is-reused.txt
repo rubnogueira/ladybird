@@ -1,0 +1,4 @@
+Scripts ran: arrived.js, vary-cookie.js, in-flight.js
+Requests for arrived.js: 1
+Requests for in-flight.js: 1
+Requests for vary-cookie.js: 2

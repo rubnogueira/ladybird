@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<script src="../../include.js"></script>
+<script>
+    // While the frame's parser waits for a slow script, the speculative parser fetches the scripts after it. Their
+    // responses must be revalidated before the HTTP cache may reuse them, so the parser's own fetches only avoid going
+    // to the network again by taking the speculative fetches' responses, whether those have arrived or are in flight.
+    const server = httpTestServer();
+
+    function createEcho(path, options) {
+        const url = server.echoURL(path);
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", `${server.baseURL}/echo`, false);
+        xhr.setRequestHeader("Content-Type", "application/json");
+        xhr.send(JSON.stringify({ method: "GET", path: new URL(url).pathname, status: 200, ...options }));
+        return url;
+    }
+
+    function script(path, vary, delayMs) {
+        return createEcho(path, {
+            headers: { "Content-Type": "text/javascript", "Cache-Control": "private, max-age=0", "Vary": vary },
+            body: `(self.ran ??= []).push("${path.slice(1)}");`,
+            delay_ms: delayMs,
+        });
+    }
+
+    const slowURL = createEcho("/slow.js", {
+        headers: { "Content-Type": "text/javascript", "Cache-Control": "no-store" },
+        body: "",
+        delay_ms: 500,
+    });
+    const arrivedURL = script("/arrived.js", "Accept-Encoding, Origin", 0);
+    const inFlightURL = script("/in-flight.js", "Accept-Encoding, Origin", 1000);
+    const varyCookieURL = script("/vary-cookie.js", "Cookie", 0);
+    const frameURL = createEcho("/frame.html", {
+        headers: { "Content-Type": "text/html", "Cache-Control": "no-store" },
+        body: `<!DOCTYPE html><script src="${slowURL}"><\/script><script src="${arrivedURL}"><\/script><script src="${varyCookieURL}"><\/script><script src="${inFlightURL}"><\/script><script>parent.postMessage(self.ran.join(", "), "*");<\/script>`,
+    });
+
+    asyncTest(async done => {
+        const ran = new Promise(resolve => window.addEventListener("message", event => resolve(event.data), { once: true }));
+        const iframe = document.createElement("iframe");
+        iframe.src = frameURL;
+        document.body.appendChild(iframe);
+        println(`Scripts ran: ${await ran}`);
+        for (const [name, url] of [["arrived.js", arrivedURL], ["in-flight.js", inFlightURL], ["vary-cookie.js", varyCookieURL]]) {
+            const count = await (await fetch(server.recordedRequestCountURL(url))).json();
+            println(`Requests for ${name}: ${count}`);
+        }
+        done();
+    });
+</script>
+<body></body>
