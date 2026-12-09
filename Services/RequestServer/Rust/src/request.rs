@@ -774,6 +774,11 @@ unsafe extern "C" fn on_header_received(
         if let (Some(http_version), Some(_status_code)) = (parts.next(), parts.next()) {
             // NB: Observers need the HTTP version before the response body finishes.
             request.http_version = http_version.to_ascii_lowercase();
+            // NB: A connection over TCP won the race against the alternative service, which is then likely
+            //     unreachable. It came from the origin itself, so the request goes on as one to the origin.
+            if request.alternative_service.is_some() && request.http_version != b"http/3" {
+                request.give_up_on_alternative_service();
+            }
             if request.http_version == b"http/2" {
                 request.note_http2_connection();
             } else if let Some(easy) = &request.easy {
@@ -2723,6 +2728,15 @@ impl Request {
 
     /// Marks the alternative service of the request as broken, so later requests to the origin skip it, and makes the
     /// request go to the origin.
+    /// Whether the request goes to an alternative service on the origin's own host and port.
+    fn alternative_service_is_on_the_origin(&self) -> bool {
+        self.alternative_service.as_ref().is_some_and(|alternative_service| {
+            (alternative_service.host.is_empty()
+                || Some(alternative_service.host.as_str()) == self.url.serialized_host())
+                && alternative_service.port == port_or_default(&self.url)
+        })
+    }
+
     fn give_up_on_alternative_service(&mut self) {
         if let (Some(alternative_service), Some(host)) = (self.alternative_service.take(), self.url.serialized_host()) {
             self.server.alternative_services.borrow_mut().mark_broken(
@@ -2991,7 +3005,13 @@ impl Request {
 
         self.set_request_body_and_headers();
 
-        if self.alternative_service.is_some() {
+        if self.alternative_service_is_on_the_origin() {
+            // NB: Advertised HTTP/3 is often unreachable (e.g. UDP blocked along the path). An alternative on the
+            //     origin's own host and port is the origin, so as browsers do, race it against a connection over TCP,
+            //     which libcurl starts once HTTP/3 has gone unanswered for a moment. Whichever connects first carries
+            //     the request.
+            self.set_long_option(CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_3);
+        } else if self.alternative_service.is_some() {
             // https://www.rfc-editor.org/rfc/rfc7838#section-2.4
             // If the connection to the alternative service does not negotiate the expected protocol (for example, ALPN
             // fails to negotiate h2, or an Upgrade request to h2c is not accepted), the connection to the alternative

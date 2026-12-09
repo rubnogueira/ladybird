@@ -6,7 +6,7 @@
 
 use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use libhttp_rust::cache::CacheMode;
 
@@ -185,5 +185,68 @@ fn request_reuses_preconnected_connection_over_alternative_service() {
             "nothing is sent to the alternative service"
         );
         assert_eq!(server.connection_count(), 2);
+    });
+}
+
+// An alternative service on the origin's own host and port races a connection over TCP, so a network that drops
+// HTTP/3 delays the request by a moment rather than by the connect timeout. Once the connection over TCP has won, later
+// requests no longer try the alternative.
+#[test]
+fn request_races_an_unreachable_alternative_on_the_origin_against_tcp() {
+    run_test_trusting(CA_CERTIFICATE, async |mut service| {
+        let origin_port = Arc::new(AtomicU16::new(0));
+        let server = TlsServer::start_serving_concurrently(
+            DEVICE_NAME_CERTIFICATE,
+            DEVICE_NAME_KEY,
+            ApplicationProtocol::Http2,
+            {
+                let origin_port = origin_port.clone();
+                move |stream| {
+                    let port = origin_port.load(Ordering::Relaxed);
+                    serve_every_request(stream, &[("alt-svc", &format!("h3=\":{port}\""))]);
+                }
+            },
+        );
+        origin_port.store(server.port(), Ordering::Relaxed);
+        // Nothing answers HTTP/3 on the origin's port, so anything sent there stays in the socket to be read.
+        let alternative = UdpSocket::bind((Ipv4Addr::LOCALHOST, server.port())).expect("the origin's port over UDP");
+        alternative
+            .set_nonblocking(true)
+            .expect("the socket of the alternative does not block");
+        let url = format!("https://device.test:{}/", server.port());
+
+        // NB: A process that serves any site keeps the connections of each client apart, so each request below finds
+        //     no connection open to the origin, but they all learn of its alternative service.
+        let mut elapsed = Vec::new();
+        for request_id in 1..=3 {
+            let mut client = service.connect_client(RequestServer_SiteBinding::Unrestricted).await;
+            let started_at = std::time::Instant::now();
+            client.post(request_server::messages::StartRequest {
+                cache_mode: HTTP_CacheMode(CacheMode::NoStore),
+                include_credentials: HTTP_Cookie_IncludeCredentials::No,
+                ..start_request(request_id, &url)
+            });
+            let headers = client.wait_for_headers(request_id).await;
+            assert_eq!(headers.http_version.0, b"http/2");
+            let finished = client.wait_for_request_finished(request_id).await;
+            assert_eq!(finished.network_error, None);
+            elapsed.push(started_at.elapsed());
+
+            let mut buffer = [0; 2048];
+            let mut datagrams = 0;
+            while alternative.recv(&mut buffer).is_ok() {
+                datagrams += 1;
+            }
+            match request_id {
+                1 => assert_eq!(datagrams, 0, "the alternative is not known yet"),
+                2 => assert!(datagrams > 0, "the alternative is tried"),
+                _ => assert_eq!(datagrams, 0, "the alternative that lost is not tried again"),
+            }
+        }
+        assert!(
+            elapsed[1] < std::time::Duration::from_secs(1),
+            "the request does not wait out the connect timeout, but took {:?}",
+            elapsed[1]
+        );
     });
 }
