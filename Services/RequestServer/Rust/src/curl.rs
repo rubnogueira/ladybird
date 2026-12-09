@@ -10,7 +10,7 @@
 use core::ffi::{c_int, c_long, c_void};
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
@@ -36,9 +36,9 @@ struct CallbackState {
     deadline_changed: Rc<Notify>,
     /// Where the events that the multi handle handles are reported, for the stall logging.
     event_loop_watch: Option<Rc<EventLoopWatch>>,
-    /// The sockets of the HTTP/2 connections that are open in the pool of the multi handle, and the origin, as host
-    /// and port, that each of them is to.
-    http2_connections: RefCell<HashMap<curl_socket_t, (String, u16)>>,
+    /// The sockets of the HTTP/2 connections that are open in the pool of the multi handle, and the origins, as host
+    /// and port, that each of them is to. A connection that several hosts share is to each of their origins.
+    http2_connections: RefCell<HashMap<curl_socket_t, HashSet<(String, u16)>>>,
 }
 
 type OnDone = Rc<dyn Fn(&[(*mut CURL, c_int)])>;
@@ -471,7 +471,9 @@ impl Multi {
         self.callback_state
             .http2_connections
             .borrow_mut()
-            .insert(socket, (host.to_owned(), port));
+            .entry(socket)
+            .or_default()
+            .insert((host.to_owned(), port));
     }
 
     /// Forgets the connection of an easy handle's transfer as an HTTP/2 connection, as it turned out to be another.
@@ -491,6 +493,7 @@ impl Multi {
             .http2_connections
             .borrow()
             .values()
+            .flatten()
             .any(|(connection_host, connection_port)| connection_host == host && *connection_port == port)
     }
 

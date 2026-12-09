@@ -7,6 +7,7 @@
 //! Requests to different hosts that one HTTP/2 connection may serve.
 
 use std::ffi::CString;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::os::unix::ffi::OsStrExt;
 
 use libhttp_rust::cache::CacheMode;
@@ -14,7 +15,7 @@ use libhttp_rust::cache::CacheMode;
 use super::harness::{TemporaryDirectory, TestClient, default_options, run_test, start_request};
 use super::http2_connection_specific_fields::{
     CLIENT_PREFACE, FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FRAME_HEADER_SIZE, FRAME_TYPE_HEADERS,
-    FRAME_TYPE_SETTINGS, append_frame,
+    FRAME_TYPE_SETTINGS, append_frame, append_literal_field,
 };
 use super::tls_server::{ApplicationProtocol, TlsServer, TlsStream};
 use crate::ipc_types::{
@@ -71,7 +72,7 @@ xV13Znb9OA78zUXgGTVy9CxfPnyhRANCAAQKibnREo53g7ZL0jscdvlHDX0gkG3H
 
 /// Answers each request on a connection with an empty response: 421 Misdirected Request if `is_misdirected` says so for
 /// the name that the client asked the connection for and the stream of the request, and 200 OK otherwise.
-fn serve(stream: &mut TlsStream, is_misdirected: impl Fn(&str, u32) -> bool) {
+fn serve(stream: &mut TlsStream, is_misdirected: impl Fn(&str, u32) -> bool, response_fields: &[(&str, &str)]) {
     let server_name = stream.server_name().unwrap_or_default();
     let mut settings = Vec::new();
     append_frame(&mut settings, FRAME_TYPE_SETTINGS, 0, 0, &[]);
@@ -105,17 +106,21 @@ fn serve(stream: &mut TlsStream, is_misdirected: impl Fn(&str, u32) -> bool) {
             }
             if frame_type == FRAME_TYPE_HEADERS {
                 // ":status: 200", from the static table, or ":status: 421", a literal value for its name in that table.
-                let block: &[u8] = if is_misdirected(&server_name, stream_id) {
-                    &[0x08, 0x03, b'4', b'2', b'1']
+                let block = if is_misdirected(&server_name, stream_id) {
+                    vec![0x08, 0x03, b'4', b'2', b'1']
                 } else {
-                    &[0x88]
+                    let mut block = vec![0x88];
+                    for (name, value) in response_fields {
+                        append_literal_field(&mut block, name, value);
+                    }
+                    block
                 };
                 append_frame(
                     &mut response,
                     FRAME_TYPE_HEADERS,
                     FLAG_END_HEADERS | FLAG_END_STREAM,
                     stream_id,
-                    block,
+                    &block,
                 );
             }
             offset += FRAME_HEADER_SIZE + length;
@@ -128,7 +133,7 @@ fn serve(stream: &mut TlsStream, is_misdirected: impl Fn(&str, u32) -> bool) {
 
 fn start_server(certificate: &str, key: &str) -> TlsServer {
     TlsServer::start_serving_concurrently(certificate, key, ApplicationProtocol::Http2, |stream| {
-        serve(stream, |_, _| false);
+        serve(stream, |_, _| false, &[]);
     })
 }
 
@@ -202,9 +207,11 @@ fn a_misdirected_request_goes_again_over_a_connection_of_its_own() {
     // The request to b.test is the second on the connection to a.test, which answers it with a 421.
     let server =
         TlsServer::start_serving_concurrently(SHARED_CERTIFICATE, SHARED_KEY, ApplicationProtocol::Http2, |stream| {
-            serve(stream, |server_name, stream_id| {
-                server_name == "a.test" && stream_id == 3
-            });
+            serve(
+                stream,
+                |server_name, stream_id| server_name == "a.test" && stream_id == 3,
+                &[],
+            );
         });
     run_test_coalescing(true, async |client| {
         let mut client = TlsClient(client, &server);
@@ -215,5 +222,35 @@ fn a_misdirected_request_goes_again_over_a_connection_of_its_own() {
         assert_eq!(fetch(&mut client, 3, "a.test").await, None);
         assert_eq!(fetch(&mut client, 4, "b.test").await, None);
         assert_eq!(server.connection_count(), 2);
+    });
+}
+
+// A connection that several hosts share is one to each of them, whichever of them used it last. So a request to an
+// origin that advertises HTTP/3 goes over it rather than to the alternative service.
+#[test]
+fn a_shared_connection_keeps_each_host_off_its_alternative_service() {
+    // Nothing answers on the port of the alternative, so anything sent there stays in the socket to be read.
+    let alternative = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a local port for the alternative");
+    alternative
+        .set_nonblocking(true)
+        .expect("the socket of the alternative does not block");
+    let alt_svc = format!(
+        "h3=\":{}\"",
+        alternative.local_addr().expect("the address of the alternative").port()
+    );
+    let server = TlsServer::start_serving_concurrently(SHARED_CERTIFICATE, SHARED_KEY, ApplicationProtocol::Http2, {
+        move |stream| serve(stream, |_, _| false, &[("alt-svc", &alt_svc)])
+    });
+    run_test_coalescing(true, async |client| {
+        let mut client = TlsClient(client, &server);
+        assert_eq!(fetch(&mut client, 1, "a.test").await, None);
+        assert_eq!(fetch(&mut client, 2, "b.test").await, None);
+        assert_eq!(fetch(&mut client, 3, "a.test").await, None);
+        let mut buffer = [0; 2048];
+        assert!(
+            alternative.recv(&mut buffer).is_err(),
+            "nothing is sent to the alternative service"
+        );
+        assert_eq!(server.connection_count(), 1);
     });
 }
