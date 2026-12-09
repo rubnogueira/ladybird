@@ -41,6 +41,7 @@ void rust_html_the_end_schedule_progress_check(DOM::Document&, EndState const&);
 void rust_html_the_end_cancel(EndState const*);
 void rust_html_the_end_release(EndState const*);
 void rust_html_the_end_visit_edges(EndState const&, GC::Cell::Visitor*);
+void rust_html_the_end_did_update_the_rendering(DOM::Document&);
 }
 
 }

@@ -65,6 +65,7 @@ enum Query {
     IsInitialAboutBlank,
     PageShowing,
     PrintWhenLoaded,
+    MayWaitForTheFirstPaint,
 }
 
 /// The operations C++ runs on the Document, see web_html_the_end_run().
@@ -101,6 +102,7 @@ enum Operation {
     CompletelyFinishLoading,
     QueueNavigationTimingEntry,
     RunThePrintingSteps,
+    RequestRenderingUpdate,
 }
 
 /// The tasks the steps queue, see web_html_the_end_queue_task().
@@ -148,6 +150,9 @@ unsafe extern "C" {
     fn web_html_the_end_defer_progress_check(document: &NodeCell, timer: NonNull<c_void>);
     /// Starts a timer that runs rust_html_the_end_timed_out() once the steps have taken too long.
     fn web_html_the_end_start_timeout(document: &NodeCell) -> NonNull<c_void>;
+    /// Starts a timer that runs rust_html_the_end_did_update_the_rendering() if the Document is not painted before it
+    /// fires.
+    fn web_html_the_end_start_first_paint_timeout(document: &NodeCell) -> NonNull<c_void>;
     fn web_html_the_end_stop_timeout(timer: NonNull<c_void>);
     fn web_html_parser_perform_pre_progress_microtask_checkpoint();
 }
@@ -167,6 +172,17 @@ pub struct EndState {
     /// The Platform::Timer that reports the steps as stuck. NB: It also tells this state apart from the others, which
     ///     tasks and deferred invocations name it by. They keep it alive, so no other state can have it meanwhile.
     timeout: NonNull<c_void>,
+    /// Where the first deferred script is in waiting for the Document to be painted, see waits_for_the_first_paint().
+    first_paint: Cell<FirstPaint>,
+    /// The Platform::Timer that ends that wait if no paint comes.
+    first_paint_timeout: Cell<Option<NonNull<c_void>>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FirstPaint {
+    NotWaitedFor,
+    WaitingFor,
+    Done,
 }
 
 fn query(document: &NodeCell, query: Query) -> bool {
@@ -312,6 +328,46 @@ impl EndState {
         self.phase.set(Phase::Cancelled);
         // SAFETY: The state keeps the timer alive.
         unsafe { web_html_the_end_stop_timeout(self.timeout) };
+        if let Some(timer) = self.first_paint_timeout.get() {
+            // SAFETY: The state keeps the timer alive.
+            unsafe { web_html_the_end_stop_timeout(timer) };
+        }
+    }
+
+    // AD-HOC: Spinning the event loop lets a rendering update happen before the deferred scripts run, but the
+    //         stylesheets that block scripts are often what the parser waits for last, and once they have loaded, the
+    //         scripts would run before the next rendering opportunity. Other browsers render the page first, which
+    //         matters most when its resources come from the cache. So before the first deferred script, a top-level
+    //         Document that is ready to be rendered but has not been painted yet waits for its first paint, which
+    //         itself waits for the fonts in the cache, or a short while if none comes.
+    fn waits_for_the_first_paint(&self, document: &NodeCell) -> bool {
+        match self.first_paint.get() {
+            FirstPaint::WaitingFor => return true,
+            FirstPaint::Done => return false,
+            FirstPaint::NotWaitedFor => {}
+        }
+        self.first_paint.set(FirstPaint::Done);
+        if !query(document, Query::MayWaitForTheFirstPaint) {
+            return false;
+        }
+        self.first_paint.set(FirstPaint::WaitingFor);
+        run(document, Operation::RequestRenderingUpdate);
+        // SAFETY: The document is live.
+        self.first_paint_timeout
+            .set(Some(unsafe { web_html_the_end_start_first_paint_timeout(document) }));
+        true
+    }
+
+    fn did_update_the_rendering(&self, document: &NodeCell) {
+        if self.first_paint.get() != FirstPaint::WaitingFor {
+            return;
+        }
+        self.first_paint.set(FirstPaint::Done);
+        if let Some(timer) = self.first_paint_timeout.get() {
+            // SAFETY: The state keeps the timer alive.
+            unsafe { web_html_the_end_stop_timeout(timer) };
+        }
+        self.schedule_progress_check(document);
     }
 
     fn schedule_progress_check(&self, document: &NodeCell) {
@@ -365,6 +421,9 @@ impl EndState {
                     //    document has finished parsing has its "ready to be parser-executed" flag set and the parser's
                     //    Document has no style sheet that is blocking scripts.
                     if !is_ready || query(document, Query::HasAStyleSheetThatIsBlockingScripts) {
+                        return;
+                    }
+                    if self.waits_for_the_first_paint(document) {
                         return;
                     }
 
@@ -790,6 +849,8 @@ fn the_end(document: &NodeCell, parser: Option<&HtmlParser>, parser_generation: 
         parser_generation,
         // SAFETY: The document is live.
         timeout: unsafe { web_html_the_end_start_timeout(document) },
+        first_paint: Cell::new(FirstPaint::NotWaitedFor),
+        first_paint_timeout: Cell::new(None),
     });
     // SAFETY: The document is live, and takes over a reference to the state.
     unsafe { web_html_the_end_set_document_state(document, Rc::into_raw(Rc::clone(&state)).cast()) };
@@ -861,6 +922,22 @@ pub extern "C" fn rust_html_the_end_timed_out(document: &NodeCell) {
     }
 }
 
+/// Lets the deferred scripts of `document` run once it has been painted for the first time, or once that took too long.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_the_end_did_update_the_rendering(document: &NodeCell) {
+    // SAFETY: The document is live.
+    let state = unsafe { web_html_the_end_document_state(document) }.cast::<EndState>();
+    if state.is_null() {
+        return;
+    }
+    // SAFETY: The Document keeps a reference to its state, which this adds another to.
+    let state = unsafe {
+        Rc::increment_strong_count(state);
+        Rc::from_raw(state)
+    };
+    state.did_update_the_rendering(document);
+}
+
 /// Checks the progress of the parser end state `state` of `document` once the current task is done.
 ///
 /// # Safety
@@ -909,6 +986,9 @@ pub unsafe extern "C" fn rust_html_the_end_visit_edges(state: &EndState, visitor
             visitor.visit_foreign_cell(parser);
         }
         visitor.visit_foreign_cell(state.timeout);
+        if let Some(timer) = state.first_paint_timeout.get() {
+            visitor.visit_foreign_cell(timer);
+        }
         if let Some(target) = state.fragment_target_awaiting_style_sheets.get() {
             visitor.visit_foreign_cell(target.cast());
         }

@@ -316,6 +316,7 @@ enum class TheEndQuery : u8 {
     IsInitialAboutBlank,
     PageShowing,
     PrintWhenLoaded,
+    MayWaitForTheFirstPaint,
 };
 
 enum class TheEndOperation : u8 {
@@ -348,6 +349,7 @@ enum class TheEndOperation : u8 {
     CompletelyFinishLoading,
     QueueNavigationTimingEntry,
     RunThePrintingSteps,
+    RequestRenderingUpdate,
 };
 
 enum class TheEndTask : u8 {
@@ -376,6 +378,7 @@ void web_html_the_end_finish_loading_while_delaying_the_load_event(DOM::Document
 void web_html_the_end_queue_task(DOM::Document&, Platform::Timer&, TheEndTask);
 void web_html_the_end_defer_progress_check(DOM::Document&, Platform::Timer&);
 Platform::Timer* web_html_the_end_start_timeout(DOM::Document&);
+Platform::Timer* web_html_the_end_start_first_paint_timeout(DOM::Document&);
 void web_html_the_end_stop_timeout(Platform::Timer&);
 }
 
@@ -440,6 +443,11 @@ bool web_html_the_end_query(DOM::Document& document, TheEndQuery query)
         return document.page_showing();
     case TheEndQuery::PrintWhenLoaded:
         return document.print_when_loaded();
+    case TheEndQuery::MayWaitForTheFirstPaint: {
+        auto navigable = document.navigable();
+        return navigable && navigable->is_top_level_traversable() && !document.hidden() && !document.is_render_blocked()
+            && document.paint_timing_state().set_of_previously_reported_paints.is_empty();
+    }
     }
     VERIFY_NOT_REACHED();
 }
@@ -580,6 +588,9 @@ void web_html_the_end_run(DOM::Document& document, TheEndOperation operation)
     case TheEndOperation::RunThePrintingSteps:
         document.run_the_printing_steps();
         return;
+    case TheEndOperation::RequestRenderingUpdate:
+        document.page().client().request_frame_for(document);
+        return;
     }
     VERIFY_NOT_REACHED();
 }
@@ -635,6 +646,16 @@ Platform::Timer* web_html_the_end_start_timeout(DOM::Document& document)
     static constexpr int THE_END_TIMEOUT_MS = 15000;
     auto timer = Platform::Timer::create_single_shot(GC::Heap::the(), AK::Duration::from_milliseconds(THE_END_TIMEOUT_MS), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(document)), [](auto& document) {
         rust_html_the_end_timed_out(document);
+    }));
+    timer->start();
+    return timer.ptr();
+}
+
+Platform::Timer* web_html_the_end_start_first_paint_timeout(DOM::Document& document)
+{
+    static constexpr int FIRST_PAINT_TIMEOUT_MS = 250;
+    auto timer = Platform::Timer::create_single_shot(GC::Heap::the(), AK::Duration::from_milliseconds(FIRST_PAINT_TIMEOUT_MS), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(document)), [](auto& document) {
+        Parser::rust_html_the_end_did_update_the_rendering(document);
     }));
     timer->start();
     return timer.ptr();
