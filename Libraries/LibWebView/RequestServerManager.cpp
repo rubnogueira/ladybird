@@ -144,6 +144,52 @@ ErrorOr<NonnullRefPtr<RequestServerInstance>> RequestServerManager::launch(Nonnu
     return instance;
 }
 
+bool RequestServerManager::keeps_spare_process() const
+{
+    // NB: Only a RequestServer that confines itself can start up before it knows where its disk cache is.
+#if defined(AK_OS_MACOS)
+    if (!uses_site_request_servers())
+        return false;
+    // Tests and WebDriver sessions get exactly the processes they ask for.
+    if (Application::web_content_options().is_test_mode == IsTestMode::Yes)
+        return false;
+    auto const& browser_options = Application::browser_options();
+    if (browser_options.webdriver_browser_endpoint.has_value())
+        return false;
+    if (browser_options.debug_helper_processes.contains_slow(ProcessType::RequestServer) || browser_options.profile_helper_process == ProcessType::RequestServer)
+        return false;
+    return true;
+#else
+    return false;
+#endif
+}
+
+void RequestServerManager::launch_spare_process()
+{
+    if (!keeps_spare_process())
+        return;
+    if (m_spare_process.has_value() && m_spare_process->client->is_open())
+        return;
+    if (m_has_queued_task_to_launch_spare_process)
+        return;
+    m_has_queued_task_to_launch_spare_process = true;
+
+    Core::deferred_invoke([this] {
+        m_has_queued_task_to_launch_spare_process = false;
+        auto spare = launch_spare_request_server_process();
+        if (spare.is_error()) {
+            dbgln("Unable to launch a spare RequestServer: {}", spare.error());
+            return;
+        }
+        m_spare_process = spare.release_value();
+        m_spare_process->client->on_request_server_died = [this] {
+            m_spare_process.clear();
+        };
+        if (auto process = Application::process_manager().find_child(m_spare_process->identity.child_id); process.has_value())
+            process->set_title("(spare)"_utf16);
+    });
+}
+
 ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instance)
 {
     // Private sessions keep nothing on disk. Every RequestServer of a session would open the same cache otherwise.
@@ -151,7 +197,23 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
     auto is_private = instance.session().is_private();
     auto keeps_disk_cache = is_private == IsPrivate::No && (instance.site().has_value() || !uses_site_request_servers());
     auto disk_cache_mode = keeps_disk_cache ? Application::request_server_options().http_disk_cache_mode : HTTPDiskCacheMode::Disabled;
-    auto control_client = TRY(launch_request_server_process(instance.cache_path(), instance.site(), is_private, disk_cache_mode));
+
+    // A site's RequestServer is often what a navigation to the site waits for first, so it takes the spare if there is
+    // one, which only has to confine itself.
+    RefPtr<Requests::RequestControlClient> control_client;
+    if (instance.site().has_value() && is_private == IsPrivate::No && m_spare_process.has_value()) {
+        auto spare = m_spare_process.release_value();
+        if (spare.client->is_open()) {
+            auto assigned = assign_spare_request_server_process(move(spare), instance.cache_path(), *instance.site(), disk_cache_mode);
+            if (assigned.is_error())
+                dbgln("Unable to assign the spare RequestServer: {}", assigned.error());
+            else
+                control_client = assigned.release_value();
+        }
+    }
+    if (!control_client)
+        control_client = TRY(launch_request_server_process(instance.cache_path(), instance.site(), is_private, disk_cache_mode));
+    launch_spare_process();
 
     auto weak_instance = instance.make_weak_ptr();
     control_client->on_client_disconnected = [weak_instance](int client_id) {

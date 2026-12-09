@@ -653,38 +653,15 @@ static Vector<ByteString> files_that_requests_are_answered_from(StringView resou
     return files;
 }
 
-ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_process(ByteString const& cache_path, Optional<Utf16String> const& site, IsPrivate is_private, HTTPDiskCacheMode http_disk_cache_mode)
+// The arguments of every RequestServer but those for its disk cache, and the files it answers requests from.
+static Vector<ByteString> request_server_arguments(Vector<ByteString>& substituted_files)
 {
     auto const& request_server_options = Application::request_server_options();
 
     Vector<ByteString> arguments;
-
-    arguments.append("--cache-path"sv);
-    arguments.append(cache_path);
-
     for (auto const& certificate : request_server_options.certificates)
         arguments.append(ByteString::formatted("--certificate={}", certificate));
 
-    arguments.append("--http-disk-cache-mode"sv);
-
-    // The directory that the RequestServer keeps its disk cache in, which is the one place it writes to.
-    // NB: The names have to match the ones the disk cache gives its directories in LibHTTP's Rust crate.
-    Optional<ByteString> disk_cache_directory;
-    switch (http_disk_cache_mode) {
-    case HTTPDiskCacheMode::Disabled:
-        arguments.append("disabled"sv);
-        break;
-    case HTTPDiskCacheMode::Enabled:
-        arguments.append("enabled"sv);
-        disk_cache_directory = LexicalPath { cache_path }.append("Cache"sv).string();
-        break;
-    case HTTPDiskCacheMode::Testing:
-        arguments.append("testing"sv);
-        disk_cache_directory = LexicalPath { cache_path }.append("TestCache"sv).string();
-        break;
-    }
-
-    Vector<ByteString> substituted_files;
     if (request_server_options.resource_substitution_map_path.has_value()) {
         arguments.append(ByteString::formatted("--resource-map={}", *request_server_options.resource_substitution_map_path));
         substituted_files = files_that_requests_are_answered_from(*request_server_options.resource_substitution_map_path);
@@ -692,8 +669,49 @@ ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_pro
 
     if (Application::web_content_options().is_test_mode == IsTestMode::Yes)
         arguments.append("--test-mode"sv);
+    return arguments;
+}
 
-    auto sandbox_policy = RequestServer::sandbox_policy(request_server_options.certificates, substituted_files, disk_cache_directory.map([](auto const& directory) -> StringView { return directory; }));
+// The name of the disk cache mode for a RequestServer, which also sets the directory that the RequestServer keeps its
+// disk cache in, the one place it writes to.
+static StringView disk_cache_mode_name(HTTPDiskCacheMode http_disk_cache_mode, ByteString const& cache_path, Optional<ByteString>& disk_cache_directory)
+{
+    // NB: The names have to match the ones the disk cache gives its directories in LibHTTP's Rust crate.
+    switch (http_disk_cache_mode) {
+    case HTTPDiskCacheMode::Disabled:
+        return "disabled"sv;
+    case HTTPDiskCacheMode::Enabled:
+        disk_cache_directory = LexicalPath { cache_path }.append("Cache"sv).string();
+        return "enabled"sv;
+    case HTTPDiskCacheMode::Testing:
+        disk_cache_directory = LexicalPath { cache_path }.append("TestCache"sv).string();
+        return "testing"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static void configure_request_server_for_site(Requests::RequestControlClient& client, Optional<Utf16String> const& site)
+{
+    if (site.has_value())
+        client.async_set_top_level_site(*site);
+    client.async_set_disk_cache_settings(Application::settings().disk_cache_settings());
+    client.async_set_proxy_configuration(Application::request_server_options().proxy_configuration);
+    if (!Application::settings().dns_settings().has<SystemDNS>())
+        apply_dns_settings(client);
+}
+
+ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_process(ByteString const& cache_path, Optional<Utf16String> const& site, IsPrivate is_private, HTTPDiskCacheMode http_disk_cache_mode)
+{
+    Vector<ByteString> substituted_files;
+    auto arguments = request_server_arguments(substituted_files);
+
+    Optional<ByteString> disk_cache_directory;
+    arguments.append("--cache-path"sv);
+    arguments.append(cache_path);
+    arguments.append("--http-disk-cache-mode"sv);
+    arguments.append(disk_cache_mode_name(http_disk_cache_mode, cache_path, disk_cache_directory));
+
+    auto sandbox_policy = RequestServer::sandbox_policy(Application::request_server_options().certificates, substituted_files, disk_cache_directory.map([](auto const& directory) -> StringView { return directory; }));
 
     RefPtr<Requests::RequestControlClient> client;
     TRY(launch_helper_process("ladybird-net"sv, move(arguments), sandbox_policy, is_private, [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<Process> {
@@ -704,14 +722,62 @@ ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_pro
         return move(process);
     }));
 
-    if (site.has_value())
-        client->async_set_top_level_site(*site);
-    client->async_set_disk_cache_settings(Application::settings().disk_cache_settings());
-    client->async_set_proxy_configuration(request_server_options.proxy_configuration);
-    if (!Application::settings().dns_settings().has<SystemDNS>())
-        apply_dns_settings(*client);
-
+    configure_request_server_for_site(*client, site);
     return client.release_nonnull();
+}
+
+ErrorOr<SpareRequestServer> launch_spare_request_server_process()
+{
+    Vector<ByteString> substituted_files;
+    auto arguments = request_server_arguments(substituted_files);
+
+    // The process reads where its disk cache is from this pipe once it is assigned to a site.
+    auto pipe_fds = TRY(Core::System::pipe2(O_CLOEXEC));
+    auto read_end = TRY(Core::File::adopt_fd(pipe_fds[0].release(), Core::File::OpenMode::Read));
+    auto write_end = TRY(Core::File::adopt_fd(pipe_fds[1].release(), Core::File::OpenMode::Write));
+#if defined(F_SETNOSIGPIPE)
+    // If the process is gone, writing to the pipe must fail instead of killing us with SIGPIPE.
+    if (::fcntl(write_end->fd(), F_SETNOSIGPIPE, 1) < 0)
+        return Error::from_syscall("fcntl(F_SETNOSIGPIPE)"sv, errno);
+#endif
+    // Reserve a distinct destination so dup2 clears close-on-exec in the child.
+    auto child_fd = TRY(Core::System::fcntl(read_end->fd(), F_DUPFD_CLOEXEC, 0));
+    auto child_file = TRY(Core::File::adopt_fd(child_fd, Core::File::OpenMode::Read));
+    arguments.append("--spare-assignment-fd"sv);
+    arguments.append(ByteString::number(child_fd));
+
+    // NB: The process confines itself once it knows where its disk cache is, so the policy it is launched with has none.
+    auto sandbox_policy = RequestServer::sandbox_policy(Application::request_server_options().certificates, substituted_files, {});
+
+    RefPtr<Requests::RequestControlClient> client;
+    auto identity = TRY(launch_helper_process("ladybird-net"sv, move(arguments), sandbox_policy, IsPrivate::No, [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<Process> {
+        auto spawn_options = options;
+        spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = read_end->fd(), .fd = child_file->fd() });
+        auto [process, new_client] = TRY(Process::spawn<Requests::RequestControlClient>(ProcessType::RequestServer, spawn_options, capture_output));
+        client = move(new_client);
+        return move(process);
+    }));
+
+    return SpareRequestServer { client.release_nonnull(), identity, move(write_end) };
+}
+
+ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> assign_spare_request_server_process(SpareRequestServer spare, ByteString const& cache_path, Utf16String const& site, HTTPDiskCacheMode http_disk_cache_mode)
+{
+    // The disk cache mode and the cache path, each followed by a NUL, as the RequestServer reads them.
+    Optional<ByteString> disk_cache_directory;
+    StringBuilder assignment;
+    assignment.append(disk_cache_mode_name(http_disk_cache_mode, cache_path, disk_cache_directory));
+    assignment.append('\0');
+    assignment.append(cache_path);
+    assignment.append('\0');
+    TRY(spare.assignment->write_until_depleted(assignment.string_view().bytes()));
+    spare.assignment->close();
+
+    if (auto process = Application::process_manager().find_child(spare.identity.child_id); process.has_value())
+        process->set_site_url(URL::Parser::basic_parse(site));
+
+    configure_request_server_for_site(*spare.client, site);
+    return spare.client;
 }
 
 ErrorOr<RequestServerClientConnection> connect_new_request_server_client(BrowsingSession& session, RequestServer::SiteBinding site_binding)
