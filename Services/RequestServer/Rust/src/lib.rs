@@ -213,6 +213,62 @@ mod entry {
         sample_allocators: Option<SampleAllocators>,
         apply_sandbox: Option<ApplySandbox>,
         sandbox_context: *mut c_void,
+        spare_assignment_fd: core::ffi::c_int,
+    }
+
+    /// Waits for the UI process to say what a spare process is for, which it writes as the disk cache mode and the
+    /// cache path, each followed by a NUL. The process does nothing else meanwhile, and runs no other thread. Gives
+    /// nothing if the UI process closed the pipe without assigning the process, as it does when it exits.
+    #[cfg(unix)]
+    fn read_spare_assignment(fd: core::ffi::c_int) -> Result<Option<(String, PathBuf)>, String> {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+
+        // SAFETY: The UI process gave this process the read end of a pipe, which nothing else here owns.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut assignment = Vec::new();
+        file.read_to_end(&mut assignment)
+            .map_err(|error| format!("could not read the spare assignment: {error}"))?;
+        parse_spare_assignment(&assignment)
+    }
+
+    #[cfg(windows)]
+    fn read_spare_assignment(_: core::ffi::c_int) -> Result<Option<(String, PathBuf)>, String> {
+        Err("spare processes are not supported here".to_owned())
+    }
+
+    #[cfg(unix)]
+    fn parse_spare_assignment(assignment: &[u8]) -> Result<Option<(String, PathBuf)>, String> {
+        use std::os::unix::ffi::OsStringExt;
+
+        if assignment.is_empty() {
+            return Ok(None);
+        }
+        let mut fields = assignment.split(|&byte| byte == 0);
+        match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some(mode), Some(cache_path), Some([]), None) => Ok(Some((
+                String::from_utf8(mode.to_vec()).map_err(|_| "the disk cache mode is not UTF-8".to_owned())?,
+                PathBuf::from(std::ffi::OsString::from_vec(cache_path.to_vec())),
+            ))),
+            _ => Err("the spare assignment is malformed".to_owned()),
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    mod tests {
+        use super::parse_spare_assignment;
+        use std::path::PathBuf;
+
+        #[test]
+        fn spare_assignment() {
+            assert_eq!(
+                parse_spare_assignment(b"enabled\0/profile/cache\0"),
+                Ok(Some(("enabled".to_owned(), PathBuf::from("/profile/cache"))))
+            );
+            assert_eq!(parse_spare_assignment(b""), Ok(None));
+            assert!(parse_spare_assignment(b"enabled\0/profile/cache").is_err());
+            assert!(parse_spare_assignment(b"enabled\0/profile/cache\0more\0").is_err());
+        }
     }
 
     /// Confines the process to the files that the service needs.
@@ -271,12 +327,27 @@ mod entry {
             .map(ResourceSubstitutionMap::file_paths)
             .unwrap_or_default();
 
-        // SAFETY: The caller promises that the bytes are readable.
-        let (http_disk_cache_mode, cache_path) = unsafe {
-            (
-                ffi_options.http_disk_cache_mode.to_string(),
-                ffi_options.cache_path.to_path(),
-            )
+        // SAFETY: No other thread is running yet, which is when libcurl may be initialized.
+        if unsafe { curl_global_init(CURL_GLOBAL_DEFAULT) } != CURLE_OK {
+            return Err("could not initialize libcurl".to_owned());
+        }
+        tls::initialize(!certificate_path.is_empty());
+
+        // NB: A spare process has started up as far as it can without knowing its site, which is where most of the
+        //     time to start one goes. It opens its disk cache and confines itself once it is assigned to a site.
+        let (http_disk_cache_mode, cache_path) = if ffi_options.spare_assignment_fd >= 0 {
+            let Some(assignment) = read_spare_assignment(ffi_options.spare_assignment_fd)? else {
+                return Ok(());
+            };
+            assignment
+        } else {
+            // SAFETY: The caller promises that the bytes are readable.
+            unsafe {
+                (
+                    ffi_options.http_disk_cache_mode.to_string(),
+                    ffi_options.cache_path.to_path(),
+                )
+            }
         };
         let disk_cache_mode = match http_disk_cache_mode.as_str() {
             "disabled" => None,
@@ -331,13 +402,6 @@ mod entry {
                 unsafe { guess_mime_type(FfiBytes::lend(path.as_bytes())).to_string() }
             }),
         };
-
-        // SAFETY: No other thread is running yet, which is when libcurl may be initialized.
-        if unsafe { curl_global_init(CURL_GLOBAL_DEFAULT) } != CURLE_OK {
-            return Err("could not initialize libcurl".to_owned());
-        }
-
-        tls::initialize(options.certificate_path.is_some());
 
         // NB: The sandbox goes in before the runtime starts its threads, since Landlock only confines threads that
         //     start after it is applied.

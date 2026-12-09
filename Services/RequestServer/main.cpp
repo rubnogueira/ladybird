@@ -79,6 +79,10 @@ struct RequestServerOptions {
     // The service calls this before it starts any thread. Returns whether the process is confined.
     bool (*apply_sandbox)(void* context, RequestServerBytes const* substituted_files, size_t substituted_file_count, RequestServerBytes const* disk_cache_directory) { nullptr };
     void* sandbox_context { nullptr };
+
+    // A descriptor to read the disk cache mode and the cache path from, for a spare process that the UI launched
+    // before it knew which site the process would be for. Negative for a process launched for its site.
+    int spare_assignment_fd { -1 };
 };
 
 extern "C" int request_server_run(RequestServerOptions const*);
@@ -154,6 +158,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     StringView http_disk_cache_mode;
     StringView resource_map_path;
     StringView cache_path;
+    int spare_assignment_fd = -1;
     bool wait_for_debugger = false;
     bool disable_sandbox = false;
     bool enable_test_mode = false;
@@ -168,6 +173,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     args_parser.add_option(http_disk_cache_mode, "HTTP disk cache mode", "http-disk-cache-mode", 0, "mode");
     args_parser.add_option(resource_map_path, "Path to JSON file mapping URLs to local files", "resource-map", 0, "path");
     args_parser.add_option(cache_path, "Path to the profile cache", "cache-path", 0, "path");
+    args_parser.add_option(spare_assignment_fd, "Descriptor to read the disk cache mode and cache path from once assigned", "spare-assignment-fd", 0, "fd");
     args_parser.add_option(wait_for_debugger, "Wait for debugger", "wait-for-debugger");
     args_parser.add_option(disable_sandbox, "Disable process sandboxing", "disable-sandbox");
     args_parser.add_option(enable_test_mode, "Enable test mode", "test-mode");
@@ -226,6 +232,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         .sample_allocators = sample_allocators,
         .apply_sandbox = apply_sandbox,
         .sandbox_context = &sandbox_context,
+        .spare_assignment_fd = spare_assignment_fd,
     };
     return request_server_run(&options);
 }

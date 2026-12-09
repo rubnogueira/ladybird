@@ -22,6 +22,7 @@
 #include <LibRequests/RequestControlClient.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/SpareRequestServer.h>
 #include <RequestServer/SiteBinding.h>
 
 namespace WebView {
@@ -148,6 +149,8 @@ public:
 private:
     ErrorOr<NonnullRefPtr<RequestServerInstance>> launch(NonnullRefPtr<BrowsingSession>, Optional<Utf16String> site);
     ErrorOr<void> launch_process(RequestServerInstance&);
+    bool keeps_spare_process() const;
+    void launch_spare_process();
     void did_lose_process(RequestServerInstance&);
     void client_disconnected(RequestServerInstance&, int client_id);
     void retire(RequestServerInstance&);
@@ -173,6 +176,10 @@ private:
 
     Vector<NonnullRefPtr<RequestServerInstance>> m_instances;
     size_t m_maximum_site_instances { 0 };
+
+    // A RequestServer for the next site, which has started up as far as it can without knowing it.
+    Optional<SpareRequestServer> m_spare_process;
+    bool m_has_queued_task_to_launch_spare_process { false };
 
     // Only the UI process has this. It names the cache directories of sites, see cache_path_for_site().
     ByteBuffer m_site_cache_key;

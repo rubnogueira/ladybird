@@ -19,6 +19,7 @@
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/SpareRequestServer.h>
 #include <LibWebView/WebContentClient.h>
 #include <RequestServer/SiteBinding.h>
 
@@ -62,6 +63,9 @@ WEBVIEW_API ErrorOr<NonnullRefPtr<WebView::CompositorClient>> launch_compositor_
 // Serves the given site's partitions, or all partitions if site is empty.
 WEBVIEW_API ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_process(ByteString const& cache_path, Optional<Utf16String> const& site, IsPrivate, HTTPDiskCacheMode);
 WEBVIEW_API void apply_dns_settings(Requests::RequestControlClient&);
+
+WEBVIEW_API ErrorOr<SpareRequestServer> launch_spare_request_server_process();
+WEBVIEW_API ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> assign_spare_request_server_process(SpareRequestServer, ByteString const& cache_path, Utf16String const& site, HTTPDiskCacheMode);
 
 // Launches an ImageDecoder, which is listed with the given site, or with the given process if it serves no site.
 WEBVIEW_API ErrorOr<NonnullRefPtr<ImageDecoderControlClient>> launch_image_decoder_process(u64 owner_child_id, IsPrivate, Optional<Utf16String> const& site);
