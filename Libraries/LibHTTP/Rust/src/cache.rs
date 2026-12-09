@@ -986,13 +986,27 @@ pub fn can_freshen_stored_response(
         // * If the new response contains no strong validators but does contain one or more "weak validators", and those
         //   validators correspond to one of the initial set's stored responses, then the most recent of those matching
         //   stored responses is identified for update.
-        return stored_entity_tag.is_some_and(|stored_entity_tag| {
-            if is_weak_entity_tag(&entity_tag) {
+        // INTEROP: Servers that compress a response, as Cloudflare's and nginx's do, drop its entity tag or make it
+        //          weak, yet send the uncompressed response's strong one in a 304. Other browsers update the stored
+        //          response anyway, and taking the 304 for one to another representation would fetch the response
+        //          again every time it is revalidated. So a stored response without an entity tag that the request was
+        //          made conditional on by its Last-Modified is updated as Last-Modified says, and a weak stored entity
+        //          tag is compared weakly.
+        let Some(stored_entity_tag) = stored_entity_tag else {
+            let Some(stored_last_modified) = stored_headers.get(b"Last-Modified") else {
+                return false;
+            };
+            return not_modified_headers
+                .get(b"Last-Modified")
+                .is_none_or(|last_modified| last_modified == stored_last_modified);
+        };
+        return {
+            if is_weak_entity_tag(&entity_tag) || is_weak_entity_tag(&stored_entity_tag) {
                 entity_tags_match_weakly(&stored_entity_tag, &entity_tag)
             } else {
                 entity_tags_match_strongly(&stored_entity_tag, &entity_tag)
             }
-        });
+        };
     }
 
     if let Some(last_modified) = not_modified_headers.get(b"Last-Modified") {
@@ -1661,7 +1675,17 @@ mod tests {
         assert!(can_freshen(&[("ETag", "\"a\"")], &[("ETag", "\"a\"")]));
         assert!(!can_freshen(&[("ETag", "\"a\"")], &[("ETag", "\"b\"")]));
         assert!(!can_freshen(&[], &[("ETag", "\"a\"")]));
-        assert!(!can_freshen(&[("ETag", "W/\"a\"")], &[("ETag", "\"a\"")]));
+        assert!(can_freshen(
+            &[("Last-Modified", "x")],
+            &[("ETag", "\"a\""), ("Last-Modified", "x")]
+        ));
+        assert!(can_freshen(&[("Last-Modified", "x")], &[("ETag", "\"a\"")]));
+        assert!(!can_freshen(
+            &[("Last-Modified", "x")],
+            &[("ETag", "\"a\""), ("Last-Modified", "y")]
+        ));
+        assert!(can_freshen(&[("ETag", "W/\"a\"")], &[("ETag", "\"a\"")]));
+        assert!(!can_freshen(&[("ETag", "W/\"a\"")], &[("ETag", "\"b\"")]));
         assert!(can_freshen(&[("ETag", "\"a\"")], &[("ETag", "W/\"a\"")]));
         assert!(can_freshen(&[("ETag", "W/\"a\"")], &[("ETag", "W/\"a\"")]));
         assert!(can_freshen(&[("Last-Modified", "x")], &[("Last-Modified", "x")]));

@@ -184,9 +184,16 @@ TEST_CASE(not_modified_response_must_carry_the_stored_validators)
     EXPECT(!HTTP::can_freshen_stored_response(*stored_headers, HTTP::HeaderList::create({ { "Last-Modified", "Wed, 16 Nov 1994 12:45:26 GMT" } })));
     EXPECT(HTTP::can_freshen_stored_response(*stored_headers, HTTP::HeaderList::create()));
 
+    // NB: Servers that compress a response make its entity tag weak or drop it, yet send the strong one in a 304.
     auto weakly_stored_headers = HTTP::HeaderList::create({ { "ETag", "W/\"old\"" } });
-    EXPECT(!HTTP::can_freshen_stored_response(*weakly_stored_headers, HTTP::HeaderList::create({ { "ETag", "\"old\"" } })));
+    EXPECT(HTTP::can_freshen_stored_response(*weakly_stored_headers, HTTP::HeaderList::create({ { "ETag", "\"old\"" } })));
+    EXPECT(!HTTP::can_freshen_stored_response(*weakly_stored_headers, HTTP::HeaderList::create({ { "ETag", "\"current\"" } })));
     EXPECT(HTTP::can_freshen_stored_response(*weakly_stored_headers, HTTP::HeaderList::create({ { "ETag", "W/\"old\"" } })));
+
+    auto stored_headers_without_entity_tag = HTTP::HeaderList::create({ { "Last-Modified", "Tue, 15 Nov 1994 12:45:26 GMT" } });
+    EXPECT(HTTP::can_freshen_stored_response(*stored_headers_without_entity_tag, HTTP::HeaderList::create({ { "ETag", "\"old\"" }, { "Last-Modified", "Tue, 15 Nov 1994 12:45:26 GMT" } })));
+    EXPECT(!HTTP::can_freshen_stored_response(*stored_headers_without_entity_tag, HTTP::HeaderList::create({ { "ETag", "\"old\"" }, { "Last-Modified", "Wed, 16 Nov 1994 12:45:26 GMT" } })));
+    EXPECT(!HTTP::can_freshen_stored_response(*HTTP::HeaderList::create(), HTTP::HeaderList::create({ { "ETag", "\"old\"" } })));
 }
 
 TEST_CASE(connection_specific_fields_are_removed)
